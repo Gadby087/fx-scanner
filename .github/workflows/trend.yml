@@ -1,0 +1,47 @@
+name: trend
+
+on:
+  workflow_dispatch:
+    inputs:
+      fx_spread_bps:
+        description: "Assumed forex trading cost in basis points"
+        default: "1.5"
+      crypto_spread_bps:
+        description: "Assumed crypto trading cost in basis points"
+        default: "11"
+      carry_drag_pct:
+        description: "Yearly cost of holding positions (swap or funding), percent"
+        default: "1.5"
+
+permissions:
+  contents: read
+
+jobs:
+  trend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: Test daily trend rules
+        env:
+          FX_BPS: ${{ inputs.fx_spread_bps }}
+          CRYPTO_BPS: ${{ inputs.crypto_spread_bps }}
+          DRAG: ${{ inputs.carry_drag_pct }}
+        run: python trend_daily.py --fx-spread-bps "$FX_BPS" --crypto-spread-bps "$CRYPTO_BPS" --carry-drag-pct "$DRAG" 2>&1 | tee trend_output.txt
+
+      - name: Write results to the run summary
+        run: |
+          {
+            echo "## Daily trend-following results"
+            echo '```'
+            sed -n '/==== RESULTS ====/,$p' trend_output.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
