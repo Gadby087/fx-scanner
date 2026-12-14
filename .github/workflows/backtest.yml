@@ -1,0 +1,58 @@
+name: backtest
+
+on:
+  workflow_dispatch:
+    inputs:
+      group:
+        description: "Which markets to test"
+        type: choice
+        options:
+          - all
+          - forex
+          - crypto
+        default: all
+
+permissions:
+  contents: read
+
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: Backtest
+        env:
+          GROUP: ${{ inputs.group }}
+        run: |
+          if [ "$GROUP" = "all" ]; then ARGS=""; else ARGS="--only $GROUP"; fi
+          python backtest.py $ARGS 2>&1 | tee backtest_output.txt
+
+      - name: Risk check
+        run: |
+          for S in "Trend pullback" "Asian range breakout" "S/R rejection"; do
+            echo "=== $S ==="
+            python montecarlo.py --setup "$S" --sims 5000 || true
+            echo
+          done | tee montecarlo_output.txt
+
+      - name: Write results to the run summary
+        run: |
+          {
+            echo "## Backtest results"
+            echo '```'
+            tail -n 30 backtest_output.txt
+            echo '```'
+            echo "## Risk check (risking 1% per trade, 100 trades per simulated run)"
+            echo '```'
+            cat montecarlo_output.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
