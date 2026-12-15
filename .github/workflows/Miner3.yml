@@ -13,9 +13,11 @@ on:
         default: miner
       days:
         description: "Days of hourly history to load"
+        type: string
         default: "1100"
       horizons:
         description: "Hours to hold each trade (miner only), comma separated"
+        type: string
         default: "2,4"
 
 permissions:
@@ -26,14 +28,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: pip
+          cache: "pip"
 
-      - run: pip install -r requirements.txt scikit-learn
+      - name: Install dependencies
+        run: pip install --upgrade pip && pip install -r requirements.txt scikit-learn
 
       - name: Run tester on OANDA quotes
         env:
@@ -42,16 +47,36 @@ jobs:
           DAYS: ${{ inputs.days }}
           HORIZONS: ${{ inputs.horizons }}
         run: |
+          set -o pipefail
           ARGS=""
-          if [ "$TOOL" = "miner" ]; then ARGS="--horizons $HORIZONS"; fi
+          if [ "$TOOL" = "miner" ]; then
+            ARGS="--horizons $HORIZONS"
+          fi
           python miner3.py --tool "$TOOL" --days "$DAYS" $ARGS 2>&1 | tee miner3_output.txt
 
+      - name: Upload miner3 log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: miner3-report-${{ github.run_id }}
+          path: miner3_output.txt
+          if-no-files-found: warn
+
       - name: Write results to the run summary
+        if: always()
         run: |
           {
-            echo "## OANDA-quote results"
+            echo "## OANDA-quote results (Tool: ${{ inputs.tool }}, Days: ${{ inputs.days }}, Horizons: ${{ inputs.horizons }}h)"
             echo '```'
-            grep -E "^Measured" miner3_output.txt || true
-            sed -n '/==== RESULTS ====/,$p' miner3_output.txt
+            if [ -f miner3_output.txt ]; then
+              grep -E "^Measured" miner3_output.txt || true
+              if grep -q "==== RESULTS ====" miner3_output.txt; then
+                sed -n '/==== RESULTS ====/,$p' miner3_output.txt
+              else
+                tail -n 50 miner3_output.txt
+              fi
+            else
+              echo "No miner3_output.txt generated."
+            fi
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
