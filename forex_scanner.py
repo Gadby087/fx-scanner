@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Forex/Crypto Scanner AI calibrated for 2-5 high-quality signals daily with cost & approval gating."""
+"""Forex/Crypto Scanner AI with lookback-bars, active session automation, cost model, and approval queue."""
 
 import argparse
 from datetime import datetime, timezone
@@ -31,6 +31,21 @@ CONTEXT_TICKERS = {
     "gold": "GC=F",
     "btc": "BTC-USD",
 }
+
+ACTIVE_FX_SESSIONS = {"LONDON", "NEW_YORK", "LDN_NY_OVERLAP"}
+
+
+def parse_bool(value: Any, default: bool = True) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    text = str(value).strip().lower()
+    if text in {"1", "true", "yes", "on", "y"}:
+        return True
+    if text in {"0", "false", "no", "off", "n"}:
+        return False
+    return default
 
 
 def compute_net_r_estimate(
@@ -100,15 +115,15 @@ def fetch_1h(ticker: str, period: str = "60d") -> pd.DataFrame:
     return add_indicators(df)
 
 
-def classify_session(ts_utc: datetime) -> tuple[str, float]:
+def classify_session(ts_utc: datetime) -> tuple[str, float, bool]:
     hour = ts_utc.hour
     if 12 <= hour < 16:
-        return "LDN_NY_OVERLAP", 1.00
+        return "LDN_NY_OVERLAP", 1.00, True
     if 7 <= hour < 12:
-        return "LONDON", 0.88
+        return "LONDON", 0.90, True
     if 16 <= hour < 21:
-        return "NEW_YORK", 0.82
-    return "ASIAN_OFFPEAK", 0.55
+        return "NEW_YORK", 0.85, True
+    return "ASIAN_OFFPEAK", 0.50, False
 
 
 def get_macro_alignment(context_dfs: dict[str, pd.DataFrame], symbol: str, direction: str) -> float:
@@ -132,7 +147,8 @@ def get_macro_alignment(context_dfs: dict[str, pd.DataFrame], symbol: str, direc
     return float(np.clip(score, 0.0, 1.0))
 
 
-def evaluate_opportunity(
+def evaluate_bar(
+    idx_pos: int,
     symbol: str,
     group: str,
     df: pd.DataFrame,
@@ -140,13 +156,13 @@ def evaluate_opportunity(
     spread_bps: float,
     slippage_bps: float,
     carry_drag_pct: float,
-    min_vol_ratio: float = 0.92,
+    active_sessions_only: bool,
+    min_vol_ratio: float = 0.90,
     hold_hours: int = 12,
     sl_atr: float = 1.4,
     tp_atr: float = 2.8,
 ) -> dict[str, Any] | None:
-    i = len(df) - 1
-    row = df.iloc[i]
+    row = df.iloc[idx_pos]
 
     entry = float(row["Close"])
     open_px = float(row["Open"])
@@ -165,13 +181,16 @@ def evaluate_opportunity(
     if np.isnan(atr) or atr <= 0 or np.isnan(ema200) or vol_ratio < min_vol_ratio:
         return None
 
-    idx_ts = pd.Timestamp(df.index[i])
+    idx_ts = pd.Timestamp(df.index[idx_pos])
     dt_utc = (
         idx_ts.to_pydatetime().astimezone(timezone.utc)
         if idx_ts.tzinfo
         else idx_ts.to_pydatetime().replace(tzinfo=timezone.utc)
     )
-    session_name, session_score = classify_session(dt_utc)
+    session_name, session_score, is_active_session = classify_session(dt_utc)
+
+    if active_sessions_only and group == "FX" and not is_active_session:
+        return None
 
     bull_trend = entry > ema200 and ema50 >= ema200 * 0.998 and mom4 > -0.001
     bear_trend = entry < ema200 and ema50 <= ema200 * 1.002 and mom4 < 0.001
@@ -226,7 +245,7 @@ def evaluate_opportunity(
     ) * 100.0
     conviction_score = round(float(np.clip(raw_conviction, 0.0, 99.9)), 1)
 
-    bar_ts = str(df.index[i])
+    bar_ts = str(df.index[idx_pos])
     signal_id = hashlib.sha256(f"{symbol}|{bar_ts}|{direction}".encode("utf-8")).hexdigest()[:10]
 
     return {
@@ -234,6 +253,7 @@ def evaluate_opportunity(
         "created_at": datetime.now(timezone.utc).isoformat(),
         "bar_timestamp": bar_ts,
         "session": session_name,
+        "active_session": is_active_session,
         "setup": setup_type,
         "group": group,
         "symbol": symbol,
@@ -246,6 +266,44 @@ def evaluate_opportunity(
         "approval_required": True,
         "status": "PENDING_APPROVAL",
     }
+
+
+def evaluate_lookback(
+    symbol: str,
+    group: str,
+    df: pd.DataFrame,
+    context_dfs: dict[str, pd.DataFrame],
+    lookback_bars: int,
+    spread_bps: float,
+    slippage_bps: float,
+    carry_drag_pct: float,
+    active_sessions_only: bool,
+) -> dict[str, Any] | None:
+    bars_to_check = max(int(lookback_bars), 1)
+    start_pos = max(len(df) - bars_to_check, 0)
+    best_cand: dict[str, Any] | None = None
+
+    for pos in range(start_pos, len(df)):
+        cand = evaluate_bar(
+            idx_pos=pos,
+            symbol=symbol,
+            group=group,
+            df=df,
+            context_dfs=context_dfs,
+            spread_bps=spread_bps,
+            slippage_bps=slippage_bps,
+            carry_drag_pct=carry_drag_pct,
+            active_sessions_only=active_sessions_only,
+        )
+        if cand is None:
+            continue
+        if best_cand is None or (cand["conviction_score"], cand["est_net_r"]) > (
+            best_cand["conviction_score"],
+            best_cand["est_net_r"],
+        ):
+            best_cand = cand
+
+    return best_cand
 
 
 def load_today_signal_ids(signals_file: str, today_utc: str) -> set[str]:
@@ -272,10 +330,18 @@ def append_signals_csv(path_str: str, candidates: list[dict[str, Any]]) -> None:
         df_new.to_csv(path, index=False)
 
 
-def write_approval_queue(path_str: str, candidates: list[dict[str, Any]], today_total: int) -> None:
+def write_approval_queue(
+    path_str: str,
+    candidates: list[dict[str, Any]],
+    today_total: int,
+    current_session: str,
+    fx_session_active: bool,
+) -> None:
     payload = {
         "updated_at": datetime.now(timezone.utc).isoformat(),
         "policy": "MANUAL_APPROVAL_REQUIRED",
+        "current_utc_session": current_session,
+        "fx_session_active": fx_session_active,
         "daily_signal_count_utc": today_total,
         "candidates": candidates,
     }
@@ -291,7 +357,7 @@ def send_ntfy_alert(candidates: list[dict[str, Any]]) -> None:
     lines = [
         f"[{c['signal_id']}] {c['symbol']} {c['direction']} @ {c['entry']} "
         f"(SL {c['stop_loss']}, TP {c['take_profit']}, NetR {c['est_net_r']:+.2f}R, "
-        f"Score {c['conviction_score']}, {c['setup']})"
+        f"Score {c['conviction_score']}, {c['session']})"
         for c in candidates
     ]
     body = "High-quality daily setups awaiting your approval:\n" + "\n".join(lines)
@@ -316,18 +382,28 @@ def main() -> None:
     parser.add_argument("--carry-drag-pct", type=float, default=1.5)
     parser.add_argument("--min-conviction", type=float, default=60.0)
     parser.add_argument("--min-net-r", type=float, default=1.10)
+    parser.add_argument("--lookback-bars", type=int, default=3)
+    parser.add_argument("--active-sessions-only", type=str, default="true")
     parser.add_argument("--daily-min", type=int, default=2)
     parser.add_argument("--daily-max", type=int, default=5)
     parser.add_argument("--signals-file", type=str, default="signals_log.csv")
     parser.add_argument("--queue-file", type=str, default="pending_approval.json")
     args = parser.parse_args()
 
+    active_sessions_only = parse_bool(args.active_sessions_only, default=True)
+    lookback_bars = max(int(args.lookback_bars), 1)
+
     now_utc = datetime.now(timezone.utc)
     today_str = now_utc.strftime("%Y-%m-%d")
+    current_session, _, fx_session_active = classify_session(now_utc)
     existing_today_ids = load_today_signal_ids(args.signals_file, today_str)
     remaining_daily_slots = max(args.daily_max - len(existing_today_ids), 0)
 
     print(f"Forex Scanner AI started at {now_utc.isoformat()} | UTC Date: {today_str}")
+    print(
+        f"Session check: now={current_session} (FX active={fx_session_active}) "
+        f"| active_sessions_only={active_sessions_only} | lookback_bars={lookback_bars}"
+    )
     print(
         f"Daily target: {args.daily_min}-{args.daily_max} signals/day "
         f"| Already logged today: {len(existing_today_ids)} | Remaining slots today: {remaining_daily_slots}"
@@ -349,17 +425,20 @@ def main() -> None:
             if df.empty:
                 print(f"[SCAN] {sym:8s}: no data")
                 continue
-            cand = evaluate_opportunity(
+            cand = evaluate_lookback(
                 symbol=sym,
                 group=group,
                 df=df,
                 context_dfs=context_dfs,
+                lookback_bars=lookback_bars,
                 spread_bps=bps,
                 slippage_bps=args.slippage_bps,
                 carry_drag_pct=args.carry_drag_pct,
+                active_sessions_only=active_sessions_only,
             )
             if cand is None:
-                print(f"[SCAN] {sym:8s}: no valid setup")
+                reason = "off-peak FX session" if (active_sessions_only and group == "FX" and not fx_session_active) else "no valid setup"
+                print(f"[SCAN] {sym:8s}: {reason}")
                 continue
             evaluated.append(cand)
 
@@ -392,29 +471,29 @@ def main() -> None:
     for c in evaluated:
         is_sel = any(s["signal_id"] == c["signal_id"] for s in selected)
         print(
-            f"[SCAN] {c['symbol']:8s} | {c['direction']:5s} | {c['setup']:18s} "
-            f"| score={c['conviction_score']:4.1f} | net_R={c['est_net_r']:+.3f}R "
+            f"[SCAN] {c['symbol']:8s} | {c['direction']:5s} | {c['session']:14s} "
+            f"| {c['setup']:18s} | score={c['conviction_score']:4.1f} | net_R={c['est_net_r']:+.3f}R "
             f"| id={c['signal_id']} | selected={is_sel}"
         )
 
     append_signals_csv(args.signals_file, selected)
     today_total = len(existing_today_ids) + len(selected)
-    write_approval_queue(args.queue_file, selected, today_total)
+    write_approval_queue(args.queue_file, selected, today_total, current_session, fx_session_active)
     send_ntfy_alert(selected)
 
     print("\n==== RESULTS ====")
     print(
         f"DAILY_SIGNALS | queued_now={len(selected):2d} | today_total={today_total:2d} "
-        f"| target={args.daily_min}-{args.daily_max} | approval=MANUAL"
+        f"| target={args.daily_min}-{args.daily_max} | session={current_session} | approval=MANUAL"
     )
     for c in selected:
         print(
             f"SIGNAL | id={c['signal_id']} | {c['symbol']:8s} | {c['direction']:5s} "
             f"| entry={c['entry']} | SL={c['stop_loss']} | TP={c['take_profit']} "
-            f"| net_R={c['est_net_r']:+.3f}R | score={c['conviction_score']:4.1f} | {c['setup']}"
+            f"| net_R={c['est_net_r']:+.3f}R | score={c['conviction_score']:4.1f} | {c['session']} | {c['setup']}"
         )
 
 
 if __name__ == "__main__":
     main()
-                        
+    
