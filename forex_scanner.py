@@ -16,6 +16,12 @@ import pandas as pd
 import requests
 import yfinance as yf
 
+try:
+    from signal_logger import append_signal_log
+except ImportError:
+    def append_signal_log(plan: dict) -> None:
+        return None
+
 PAIRS = {
     "EUR/USD": "EURUSD=X",
     "GBP/USD": "GBPUSD=X",
@@ -230,7 +236,6 @@ def detect_setups(df: pd.DataFrame) -> list:
 
     setups = []
 
-    # 1. Trend pullback + momentum turn
     if close > ema200 and ema50 > ema200 and slope > 0.15:
         near_ema50 = abs(low - ema50) <= atr * 0.65 or abs(close - ema50) <= atr * 0.5
         if near_ema50 and close > open_p and rsi > prev_rsi and 35 <= rsi <= 65:
@@ -243,7 +248,6 @@ def detect_setups(df: pd.DataFrame) -> list:
             score = min(0.92, 0.62 + min(abs(slope) * 0.12, 0.20) + (0.08 if close < ema50 else 0.0))
             setups.append(("TREND_PULLBACK", "SHORT", score, vol_ratio))
 
-    # 2. Range / session breakout with momentum
     if not recent.empty:
         range_high = float(recent["High"].max())
         range_low = float(recent["Low"].min())
@@ -252,7 +256,6 @@ def detect_setups(df: pd.DataFrame) -> list:
         elif close < range_low and close < ema200 and rsi <= 48:
             setups.append(("BREAKOUT", "SHORT", 0.70, vol_ratio))
 
-    # 3. Structural S/R wick rejection (entry timing refinement)
     body = abs(close - open_p)
     upper_wick = high - max(close, open_p)
     lower_wick = min(close, open_p) - low
@@ -260,15 +263,33 @@ def detect_setups(df: pd.DataFrame) -> list:
     if not recent.empty:
         swing_low = float(recent["Low"].min())
         swing_high = float(recent["High"].max())
-        if abs(low - swing_low) <= atr * 0.35 and lower_wick > max(body * 1.8, atr * 0.45) and close > open_p and close >= ema200 * 0.998:
+        if (
+            abs(low - swing_low) <= atr * 0.35
+            and lower_wick > max(body * 1.8, atr * 0.45)
+            and close > open_p
+            and close >= ema200 * 0.998
+        ):
             setups.append(("SR_REJECTION", "LONG", 0.66, vol_ratio))
-        if abs(high - swing_high) <= atr * 0.35 and upper_wick > max(body * 1.8, atr * 0.45) and close < open_p and close <= ema200 * 1.002:
+        if (
+            abs(high - swing_high) <= atr * 0.35
+            and upper_wick > max(body * 1.8, atr * 0.45)
+            and close < open_p
+            and close <= ema200 * 1.002
+        ):
             setups.append(("SR_REJECTION", "SHORT", 0.66, vol_ratio))
 
     return setups
 
 
-def build_trade_plan(symbol: str, setup_name: str, direction: str, score: float, df: pd.DataFrame, mode: str, session: str) -> dict:
+def build_trade_plan(
+    symbol: str,
+    setup_name: str,
+    direction: str,
+    score: float,
+    df: pd.DataFrame,
+    mode: str,
+    session: str,
+) -> dict:
     cfg = MODE_CONFIGS[mode]
     entry = float(df["Close"].iloc[-2])
     atr = float(df["atr"].iloc[-2])
@@ -283,7 +304,6 @@ def build_trade_plan(symbol: str, setup_name: str, direction: str, score: float,
         tp = entry - tp_dist
 
     rr = round(tp_dist / sl_dist, 2) if sl_dist > 0 else 0.0
-    # Conservative heuristic EV estimate (replace 'score' with out-of-sample win rate once backtested)
     est_ev = round((score * rr) - ((1.0 - score) * 1.0) - 0.12, 3)
 
     return {
@@ -349,7 +369,13 @@ def send_ntfy(message: str, title: str = "FX Scanner") -> bool:
         return False
 
 
-def evaluate_universe(modes_to_run: list, session_info: dict, macro_bias: dict, alerts: dict, now_ts: float) -> list:
+def evaluate_universe(
+    modes_to_run: list,
+    session_info: dict,
+    macro_bias: dict,
+    alerts: dict,
+    now_ts: float,
+) -> list:
     dispatched = []
     universe = {}
     if not session_info["is_fx_weekend"]:
@@ -404,6 +430,10 @@ def evaluate_universe(modes_to_run: list, session_info: dict, macro_bias: dict, 
                 )
                 if send_ntfy(msg, title=f"{plan['mode']}: {plan['symbol']} {plan['direction']}"):
                     alerts[alert_key] = now_ts
+                    try:
+                        append_signal_log(plan)
+                    except Exception as exc:
+                        print(f"Signal log warning: {exc}")
                     dispatched.append(msg)
     return dispatched
 
