@@ -5,12 +5,15 @@ on:
     inputs:
       fx_spread_bps:
         description: "Assumed forex trading cost in basis points"
+        type: string
         default: "1.5"
       crypto_spread_bps:
         description: "Assumed crypto trading cost in basis points"
+        type: string
         default: "11"
       horizons:
         description: "Hours to hold each trade, comma separated"
+        type: string
         default: "2,4"
 
 permissions:
@@ -21,27 +24,49 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: pip
+          cache: "pip"
 
-      - run: pip install -r requirements.txt scikit-learn
+      - name: Install dependencies
+        run: pip install --upgrade pip && pip install -r requirements.txt scikit-learn
 
       - name: Mine with extended features
         env:
           FX_BPS: ${{ inputs.fx_spread_bps }}
           CRYPTO_BPS: ${{ inputs.crypto_spread_bps }}
           HORIZONS: ${{ inputs.horizons }}
-        run: python miner2.py --fx-spread-bps "$FX_BPS" --crypto-spread-bps "$CRYPTO_BPS" --horizons "$HORIZONS" 2>&1 | tee miner2_output.txt
+        run: |
+          set -o pipefail
+          python miner2.py --fx-spread-bps "$FX_BPS" --crypto-spread-bps "$CRYPTO_BPS" --horizons "$HORIZONS" 2>&1 | tee miner2_output.txt
+
+      - name: Upload miner2 test log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: miner2-report-${{ github.run_id }}
+          path: miner2_output.txt
+          if-no-files-found: warn
 
       - name: Write results to the run summary
+        if: always()
         run: |
           {
-            echo "## Extended miner results"
+            echo "## Extended miner results (FX: ${{ inputs.fx_spread_bps }} bps, Crypto: ${{ inputs.crypto_spread_bps }} bps, Horizons: ${{ inputs.horizons }}h)"
             echo '```'
-            sed -n '/==== RESULTS ====/,$p' miner2_output.txt
+            if [ -f miner2_output.txt ]; then
+              if grep -q "==== RESULTS ====" miner2_output.txt; then
+                sed -n '/==== RESULTS ====/,$p' miner2_output.txt
+              else
+                tail -n 50 miner2_output.txt
+              fi
+            else
+              echo "No miner2_output.txt generated."
+            fi
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
