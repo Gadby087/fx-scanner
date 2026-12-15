@@ -2,8 +2,33 @@ name: scan
 
 on:
   schedule:
-    - cron: "*/15 * * * *"
+    - cron: "0 * * * *"
   workflow_dispatch:
+    inputs:
+      fx_spread_bps:
+        description: "Assumed forex trading cost in basis points"
+        type: string
+        default: "1.5"
+      crypto_spread_bps:
+        description: "Assumed crypto trading cost in basis points"
+        type: string
+        default: "11"
+      slippage_bps:
+        description: "Assumed execution slippage in basis points"
+        type: string
+        default: "0.5"
+      carry_drag_pct:
+        description: "Annualized carry drag percentage"
+        type: string
+        default: "1.5"
+      min_conviction:
+        description: "Minimum selective conviction score (0-100)"
+        type: string
+        default: "65.0"
+      min_net_r:
+        description: "Minimum net R-multiple after costs"
+        type: string
+        default: "1.25"
 
 permissions:
   contents: read
@@ -11,7 +36,7 @@ permissions:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -25,28 +50,51 @@ jobs:
       - name: Install dependencies
         run: pip install --upgrade pip && pip install -r requirements.txt
 
-      - name: Restore and save sent alerts state
-        uses: actions/cache@v4
-        with:
-          path: |
-            sent_alerts.json
-            signals_log.csv
-          key: fx-scanner-state-${{ github.run_id }}
-          restore-keys: |
-            fx-scanner-state-
-
-      - name: Run Forex Scanner
+      - name: Run selective Forex Scanner AI
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
-          NTFY_SERVER: ${{ vars.NTFY_SERVER }}
-          SCAN_MODE: ${{ vars.SCAN_MODE || 'all' }}
-        run: python forex_scanner.py --once
-
-      - name: Verify signal log output
+          NTFY_SERVER: ${{ secrets.NTFY_SERVER }}
+          FX_BPS: ${{ inputs.fx_spread_bps || '1.5' }}
+          CRYPTO_BPS: ${{ inputs.crypto_spread_bps || '11' }}
+          SLIPPAGE_BPS: ${{ inputs.slippage_bps || '0.5' }}
+          CARRY_PCT: ${{ inputs.carry_drag_pct || '1.5' }}
+          MIN_CONVICTION: ${{ inputs.min_conviction || '65.0' }}
+          MIN_NET_R: ${{ inputs.min_net_r || '1.25' }}
         run: |
-          if [ -f signals_log.csv ]; then
-            echo "=== signals_log.csv found ==="
-            cat signals_log.csv
-          else
-            echo "No signals_log.csv generated yet (normal when Alerts sent is 0)."
-          fi
+          set -o pipefail
+          python forex_scanner.py \
+            --fx-spread-bps "$FX_BPS" \
+            --crypto-spread-bps "$CRYPTO_BPS" \
+            --slippage-bps "$SLIPPAGE_BPS" \
+            --carry-drag-pct "$CARRY_PCT" \
+            --min-conviction "$MIN_CONVICTION" \
+            --min-net-r "$MIN_NET_R" 2>&1 | tee scan_output.txt
+
+      - name: Upload scan log and approval queue
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: scan-report-${{ github.run_id }}
+          path: |
+            scan_output.txt
+            pending_approval.json
+            signals_log.csv
+          if-no-files-found: ignore
+
+      - name: Write results to run summary
+        if: always()
+        run: |
+          {
+            echo "## Forex Scanner AI results"
+            echo '```'
+            if [ -f scan_output.txt ]; then
+              if grep -q "==== RESULTS ====" scan_output.txt; then
+                sed -n '/==== RESULTS ====/,$p' scan_output.txt
+              else
+                tail -n 40 scan_output.txt
+              fi
+            else
+              echo "No scan_output.txt generated."
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
