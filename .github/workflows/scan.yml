@@ -2,25 +2,16 @@ name: scan
 
 on:
   schedule:
-    - cron: "7,22,37,52 * * * *"
+    - cron: "*/15 * * * *"
   workflow_dispatch:
-    inputs:
-      mode:
-        description: "Optional mode override (all, scalping, intraday, selective, adaptive)"
-        required: false
-        default: "all"
 
 permissions:
   contents: read
 
-concurrency:
-  group: scan
-  cancel-in-progress: false
-
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -37,23 +28,25 @@ jobs:
       - name: Restore and save sent alerts state
         uses: actions/cache@v4
         with:
-          path: sent_alerts.json
-          key: alerts-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            sent_alerts.json
+            signals_log.csv
+          key: fx-scanner-state-${{ github.run_id }}
           restore-keys: |
-            alerts-
-
-      - name: Test push (manual runs only)
-        if: github.event_name == 'workflow_dispatch'
-        env:
-          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
-          SCAN_MODE: ${{ inputs.mode }}
-        run: python forex_scanner.py --test
+            fx-scanner-state-
 
       - name: Run Forex Scanner
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
-          SCAN_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'all' }}
-          MARKET_DATA_API_KEY: ${{ secrets.MARKET_DATA_API_KEY }}
-          MIN_WIN_PROB: "0.60"
-          MIN_RR: "2.0"
+          NTFY_SERVER: ${{ vars.NTFY_SERVER }}
+          SCAN_MODE: ${{ vars.SCAN_MODE || 'all' }}
         run: python forex_scanner.py --once
+
+      - name: Verify signal log output
+        run: |
+          if [ -f signals_log.csv ]; then
+            echo "=== signals_log.csv found ==="
+            cat signals_log.csv
+          else
+            echo "No signals_log.csv generated yet (normal when Alerts sent is 0)."
+          fi
