@@ -2,7 +2,7 @@ name: scan
 
 on:
   schedule:
-    - cron: "0 * * * *"
+    - cron: "0 */2 * * *"
   workflow_dispatch:
     inputs:
       fx_spread_bps:
@@ -22,13 +22,21 @@ on:
         type: string
         default: "1.5"
       min_conviction:
-        description: "Minimum selective conviction score (0-100)"
+        description: "Primary conviction threshold (0-100)"
         type: string
-        default: "65.0"
+        default: "60.0"
       min_net_r:
-        description: "Minimum net R-multiple after costs"
+        description: "Primary minimum net R after costs"
         type: string
-        default: "1.25"
+        default: "1.10"
+      daily_min:
+        description: "Target minimum signals per UTC day"
+        type: string
+        default: "2"
+      daily_max:
+        description: "Maximum signals per UTC day"
+        type: string
+        default: "5"
 
 permissions:
   contents: read
@@ -50,7 +58,7 @@ jobs:
       - name: Install dependencies
         run: pip install --upgrade pip && pip install -r requirements.txt
 
-      - name: Run selective Forex Scanner AI
+      - name: Run Forex Scanner AI
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           NTFY_SERVER: ${{ secrets.NTFY_SERVER }}
@@ -58,8 +66,10 @@ jobs:
           CRYPTO_BPS: ${{ inputs.crypto_spread_bps || '11' }}
           SLIPPAGE_BPS: ${{ inputs.slippage_bps || '0.5' }}
           CARRY_PCT: ${{ inputs.carry_drag_pct || '1.5' }}
-          MIN_CONVICTION: ${{ inputs.min_conviction || '65.0' }}
-          MIN_NET_R: ${{ inputs.min_net_r || '1.25' }}
+          MIN_CONVICTION: ${{ inputs.min_conviction || '60.0' }}
+          MIN_NET_R: ${{ inputs.min_net_r || '1.10' }}
+          DAILY_MIN: ${{ inputs.daily_min || '2' }}
+          DAILY_MAX: ${{ inputs.daily_max || '5' }}
         run: |
           set -o pipefail
           python forex_scanner.py \
@@ -68,7 +78,9 @@ jobs:
             --slippage-bps "$SLIPPAGE_BPS" \
             --carry-drag-pct "$CARRY_PCT" \
             --min-conviction "$MIN_CONVICTION" \
-            --min-net-r "$MIN_NET_R" 2>&1 | tee scan_output.txt
+            --min-net-r "$MIN_NET_R" \
+            --daily-min "$DAILY_MIN" \
+            --daily-max "$DAILY_MAX" 2>&1 | tee scan_output.txt
 
       - name: Upload scan log and approval queue
         if: always()
@@ -98,3 +110,4 @@ jobs:
             fi
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+          
