@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Selective multi-factor Forex/Crypto scanner AI with cost modeling, ntfy alerts, and approval queue."""
+"""Forex/Crypto Scanner AI calibrated for 2-5 high-quality signals daily with cost & approval gating."""
 
 import argparse
 from datetime import datetime, timezone
@@ -56,7 +56,7 @@ def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
     out["ema20"] = out["Close"].ewm(span=20, adjust=False).mean()
     out["ema50"] = out["Close"].ewm(span=50, adjust=False).mean()
     out["ema200"] = out["Close"].ewm(span=200, adjust=False).mean()
-    out["mom_6"] = out["Close"].pct_change(6)
+    out["mom_4"] = out["Close"].pct_change(4)
 
     prev_close = out["Close"].shift(1)
     tr = pd.concat(
@@ -76,8 +76,8 @@ def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
     vol_med = vol_num.rolling(48, min_periods=12).median()
     out["participation_ratio"] = np.where(vol_med > 0, vol_num / vol_med.replace(0, np.nan), out["vol_ratio"])
 
-    out["swing_high_20"] = out["High"].shift(1).rolling(20, min_periods=10).max()
-    out["swing_low_20"] = out["Low"].shift(1).rolling(20, min_periods=10).min()
+    out["swing_high_16"] = out["High"].shift(1).rolling(16, min_periods=8).max()
+    out["swing_low_16"] = out["Low"].shift(1).rolling(16, min_periods=8).min()
     return out
 
 
@@ -102,33 +102,32 @@ def fetch_1h(ticker: str, period: str = "60d") -> pd.DataFrame:
 
 def classify_session(ts_utc: datetime) -> tuple[str, float]:
     hour = ts_utc.hour
-    # London ~07:00-16:00 UTC, New York ~12:00-21:00 UTC, Overlap ~12:00-16:00 UTC
     if 12 <= hour < 16:
         return "LDN_NY_OVERLAP", 1.00
     if 7 <= hour < 12:
-        return "LONDON", 0.85
+        return "LONDON", 0.88
     if 16 <= hour < 21:
-        return "NEW_YORK", 0.80
-    return "OFF_PEAK", 0.45
+        return "NEW_YORK", 0.82
+    return "ASIAN_OFFPEAK", 0.55
 
 
 def get_macro_alignment(context_dfs: dict[str, pd.DataFrame], symbol: str, direction: str) -> float:
-    score = 0.5
+    score = 0.55
     dxy_df = context_dfs.get("dxy")
-    if dxy_df is not None and len(dxy_df) >= 25:
-        dxy_ret = float(dxy_df["Close"].iloc[-1] / dxy_df["Close"].iloc[-6] - 1.0)
+    if dxy_df is not None and len(dxy_df) >= 12:
+        dxy_ret = float(dxy_df["Close"].iloc[-1] / dxy_df["Close"].iloc[-5] - 1.0)
         if symbol.endswith("/USD"):
-            aligned = (direction == "LONG" and dxy_ret < 0) or (direction == "SHORT" and dxy_ret > 0)
-            score += 0.25 if aligned else -0.15
+            aligned = (direction == "LONG" and dxy_ret <= 0) or (direction == "SHORT" and dxy_ret >= 0)
+            score += 0.20 if aligned else -0.10
         elif symbol.startswith("USD/"):
-            aligned = (direction == "LONG" and dxy_ret > 0) or (direction == "SHORT" and dxy_ret < 0)
-            score += 0.25 if aligned else -0.15
+            aligned = (direction == "LONG" and dxy_ret >= 0) or (direction == "SHORT" and dxy_ret <= 0)
+            score += 0.20 if aligned else -0.10
 
     btc_df = context_dfs.get("btc")
-    if btc_df is not None and len(btc_df) >= 25 and symbol in CRYPTO_SYMBOLS:
-        btc_ret = float(btc_df["Close"].iloc[-1] / btc_df["Close"].iloc[-6] - 1.0)
-        aligned = (direction == "LONG" and btc_ret > 0) or (direction == "SHORT" and btc_ret < 0)
-        score += 0.25 if aligned else -0.15
+    if btc_df is not None and len(btc_df) >= 12 and symbol in CRYPTO_SYMBOLS:
+        btc_ret = float(btc_df["Close"].iloc[-1] / btc_df["Close"].iloc[-5] - 1.0)
+        aligned = (direction == "LONG" and btc_ret >= 0) or (direction == "SHORT" and btc_ret <= 0)
+        score += 0.20 if aligned else -0.10
 
     return float(np.clip(score, 0.0, 1.0))
 
@@ -141,9 +140,10 @@ def evaluate_opportunity(
     spread_bps: float,
     slippage_bps: float,
     carry_drag_pct: float,
+    min_vol_ratio: float = 0.92,
     hold_hours: int = 12,
-    sl_atr: float = 1.5,
-    tp_atr: float = 3.2,
+    sl_atr: float = 1.4,
+    tp_atr: float = 2.8,
 ) -> dict[str, Any] | None:
     i = len(df) - 1
     row = df.iloc[i]
@@ -155,39 +155,40 @@ def evaluate_opportunity(
     ema20 = float(row["ema20"])
     ema50 = float(row["ema50"])
     ema200 = float(row["ema200"])
-    mom6 = float(row["mom_6"]) if pd.notna(row["mom_6"]) else 0.0
+    mom4 = float(row["mom_4"]) if pd.notna(row["mom_4"]) else 0.0
     atr = float(row["atr"])
     vol_ratio = float(row["vol_ratio"]) if pd.notna(row["vol_ratio"]) else 0.0
     part_ratio = float(row["participation_ratio"]) if pd.notna(row["participation_ratio"]) else 1.0
-    swing_high = float(row["swing_high_20"]) if pd.notna(row["swing_high_20"]) else high_px
-    swing_low = float(row["swing_low_20"]) if pd.notna(row["swing_low_20"]) else low_px
+    swing_high = float(row["swing_high_16"]) if pd.notna(row["swing_high_16"]) else high_px
+    swing_low = float(row["swing_low_16"]) if pd.notna(row["swing_low_16"]) else low_px
 
-    if np.isnan(atr) or atr <= 0 or np.isnan(ema200) or vol_ratio < 1.05:
+    if np.isnan(atr) or atr <= 0 or np.isnan(ema200) or vol_ratio < min_vol_ratio:
         return None
 
     idx_ts = pd.Timestamp(df.index[i])
-    dt_utc = idx_ts.to_pydatetime().astimezone(timezone.utc) if idx_ts.tzinfo else idx_ts.to_pydatetime().replace(tzinfo=timezone.utc)
+    dt_utc = (
+        idx_ts.to_pydatetime().astimezone(timezone.utc)
+        if idx_ts.tzinfo
+        else idx_ts.to_pydatetime().replace(tzinfo=timezone.utc)
+    )
     session_name, session_score = classify_session(dt_utc)
 
-    # Selective trend + structure + momentum setup
-    bull_trend = entry > ema200 and ema50 > ema200 and entry > ema20 and mom6 > 0
-    bear_trend = entry < ema200 and ema50 < ema200 and entry < ema20 and mom6 < 0
+    bull_trend = entry > ema200 and ema50 >= ema200 * 0.998 and mom4 > -0.001
+    bear_trend = entry < ema200 and ema50 <= ema200 * 1.002 and mom4 < 0.001
 
-    bull_structure = (low_px <= swing_low + atr * 0.25 and entry > swing_low and entry > open_px) or (
-        entry > swing_high and entry > open_px
-    )
-    bear_structure = (high_px >= swing_high - atr * 0.25 and entry < swing_high and entry < open_px) or (
-        entry < swing_low and entry < open_px
-    )
+    bull_pullback = abs(low_px - ema50) <= atr * 0.85 and entry >= open_px and entry >= ema20 * 0.999
+    bull_breakout = entry > swing_high and entry >= open_px
+    bear_pullback = abs(high_px - ema50) <= atr * 0.85 and entry <= open_px and entry <= ema20 * 1.001
+    bear_breakdown = entry < swing_low and entry <= open_px
 
     direction = None
-    structure_tag = ""
-    if bull_trend and bull_structure:
+    setup_type = ""
+    if bull_trend and (bull_breakout or bull_pullback):
         direction = "LONG"
-        structure_tag = "BREAKOUT" if entry > swing_high else "SWEEP_RECLAIM"
-    elif bear_trend and bear_structure:
+        setup_type = "STRUCTURE_BREAKOUT" if bull_breakout else "TREND_PULLBACK"
+    elif bear_trend and (bear_breakdown or bear_pullback):
         direction = "SHORT"
-        structure_tag = "BREAKDOWN" if entry < swing_low else "SWEEP_REJECTION"
+        setup_type = "STRUCTURE_BREAKDOWN" if bear_breakdown else "TREND_PULLBACK"
 
     if direction is None:
         return None
@@ -207,9 +208,13 @@ def evaluate_opportunity(
         hold_hours=float(hold_hours),
     )
 
-    trend_mom_score = float(np.clip((abs(entry - ema200) / max(atr * 3.0, 1e-12)) * 0.6 + min(abs(mom6) * 80.0, 0.4), 0.0, 1.0))
-    vol_part_score = float(np.clip(((vol_ratio - 0.8) / 1.2) * 0.65 + (np.clip(part_ratio, 0.5, 2.0) / 2.0) * 0.35, 0.0, 1.0))
-    structure_score = 0.90 if "BREAK" in structure_tag else 0.85
+    trend_mom_score = float(
+        np.clip((abs(entry - ema200) / max(atr * 2.5, 1e-12)) * 0.65 + min(abs(mom4) * 90.0, 0.35), 0.0, 1.0)
+    )
+    vol_part_score = float(
+        np.clip(((vol_ratio - 0.75) / 1.15) * 0.65 + (np.clip(part_ratio, 0.5, 2.0) / 2.0) * 0.35, 0.0, 1.0)
+    )
+    structure_score = 0.90 if "BREAK" in setup_type else 0.82
     macro_score = get_macro_alignment(context_dfs, symbol, direction)
 
     raw_conviction = (
@@ -229,7 +234,7 @@ def evaluate_opportunity(
         "created_at": datetime.now(timezone.utc).isoformat(),
         "bar_timestamp": bar_ts,
         "session": session_name,
-        "structure": structure_tag,
+        "setup": setup_type,
         "group": group,
         "symbol": symbol,
         "direction": direction,
@@ -241,6 +246,17 @@ def evaluate_opportunity(
         "approval_required": True,
         "status": "PENDING_APPROVAL",
     }
+
+
+def load_today_signal_ids(signals_file: str, today_utc: str) -> set[str]:
+    path = Path(signals_file)
+    if not path.exists():
+        return set()
+    df = pd.read_csv(path)
+    if df.empty or "created_at" not in df.columns or "signal_id" not in df.columns:
+        return set()
+    today_rows = df[df["created_at"].astype(str).str.startswith(today_utc)]
+    return set(today_rows["signal_id"].astype(str).tolist())
 
 
 def append_signals_csv(path_str: str, candidates: list[dict[str, Any]]) -> None:
@@ -256,10 +272,11 @@ def append_signals_csv(path_str: str, candidates: list[dict[str, Any]]) -> None:
         df_new.to_csv(path, index=False)
 
 
-def write_approval_queue(path_str: str, candidates: list[dict[str, Any]]) -> None:
+def write_approval_queue(path_str: str, candidates: list[dict[str, Any]], today_total: int) -> None:
     payload = {
         "updated_at": datetime.now(timezone.utc).isoformat(),
         "policy": "MANUAL_APPROVAL_REQUIRED",
+        "daily_signal_count_utc": today_total,
         "candidates": candidates,
     }
     Path(path_str).write_text(json.dumps(payload, indent=2), encoding="utf-8")
@@ -274,40 +291,46 @@ def send_ntfy_alert(candidates: list[dict[str, Any]]) -> None:
     lines = [
         f"[{c['signal_id']}] {c['symbol']} {c['direction']} @ {c['entry']} "
         f"(SL {c['stop_loss']}, TP {c['take_profit']}, NetR {c['est_net_r']:+.2f}R, "
-        f"Score {c['conviction_score']}, {c['session']})"
+        f"Score {c['conviction_score']}, {c['setup']})"
         for c in candidates
     ]
-    body = "Selective high-conviction setups awaiting your approval:\n" + "\n".join(lines)
+    body = "High-quality daily setups awaiting your approval:\n" + "\n".join(lines)
     headers = {
-        "Title": f"Scanner AI: {len(candidates)} Approved-Queue Setup(s)",
+        "Title": f"Forex Scanner AI: {len(candidates)} Signal(s) Ready",
         "Priority": "high",
         "Tags": "chart_with_upwards_trend,lock",
     }
     try:
         resp = requests.post(f"{server}/{topic}", data=body.encode("utf-8"), headers=headers, timeout=15)
         resp.raise_for_status()
-        print(f"Sent ntfy alert to '{server}/{topic}' for {len(candidates)} candidate(s).")
+        print(f"Sent ntfy alert to '{server}/{topic}' for {len(candidates)} signal(s).")
     except requests.RequestException as exc:
         print(f"Warning: ntfy alert failed: {exc}")
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Selective Forex/Crypto Scanner AI")
+    parser = argparse.ArgumentParser(description="Forex/Crypto Scanner AI (2-5 daily signals target)")
     parser.add_argument("--fx-spread-bps", type=float, default=1.5)
     parser.add_argument("--crypto-spread-bps", type=float, default=11.0)
     parser.add_argument("--slippage-bps", type=float, default=0.5)
     parser.add_argument("--carry-drag-pct", type=float, default=1.5)
-    parser.add_argument("--min-conviction", type=float, default=65.0)
-    parser.add_argument("--min-net-r", type=float, default=1.25)
+    parser.add_argument("--min-conviction", type=float, default=60.0)
+    parser.add_argument("--min-net-r", type=float, default=1.10)
+    parser.add_argument("--daily-min", type=int, default=2)
+    parser.add_argument("--daily-max", type=int, default=5)
     parser.add_argument("--signals-file", type=str, default="signals_log.csv")
     parser.add_argument("--queue-file", type=str, default="pending_approval.json")
     args = parser.parse_args()
 
-    print(f"Forex Scanner AI started at {datetime.now(timezone.utc).isoformat()}")
+    now_utc = datetime.now(timezone.utc)
+    today_str = now_utc.strftime("%Y-%m-%d")
+    existing_today_ids = load_today_signal_ids(args.signals_file, today_str)
+    remaining_daily_slots = max(args.daily_max - len(existing_today_ids), 0)
+
+    print(f"Forex Scanner AI started at {now_utc.isoformat()} | UTC Date: {today_str}")
     print(
-        f"Costs: FX={args.fx_spread_bps}bps, Crypto={args.crypto_spread_bps}bps, "
-        f"Slippage={args.slippage_bps}bps, Carry={args.carry_drag_pct}% | "
-        f"Selective gates: conviction>={args.min_conviction}, est_net_r>={args.min_net_r}"
+        f"Daily target: {args.daily_min}-{args.daily_max} signals/day "
+        f"| Already logged today: {len(existing_today_ids)} | Remaining slots today: {remaining_daily_slots}"
     )
 
     context_dfs: dict[str, pd.DataFrame] = {}
@@ -316,7 +339,7 @@ def main() -> None:
         if not ctx_df.empty:
             context_dfs[ctx_key] = ctx_df
 
-    selected: list[dict[str, Any]] = []
+    evaluated: list[dict[str, Any]] = []
     for group, mapping, bps in [
         ("FX", FX_SYMBOLS, args.fx_spread_bps),
         ("CRYPTO", CRYPTO_SYMBOLS, args.crypto_spread_bps),
@@ -336,32 +359,62 @@ def main() -> None:
                 carry_drag_pct=args.carry_drag_pct,
             )
             if cand is None:
-                print(f"[SCAN] {sym:8s}: selective filter not met (no trade)")
+                print(f"[SCAN] {sym:8s}: no valid setup")
                 continue
-            passes = cand["conviction_score"] >= args.min_conviction and cand["est_net_r"] >= args.min_net_r
-            print(
-                f"[SCAN] {sym:8s} | {cand['direction']:5s} | {cand['session']:14s} "
-                f"| score={cand['conviction_score']:4.1f} | net_R={cand['est_net_r']:+.3f}R "
-                f"| id={cand['signal_id']} | queued={passes}"
-            )
-            if passes:
-                selected.append(cand)
+            evaluated.append(cand)
 
-    selected.sort(key=lambda x: (x["conviction_score"], x["est_net_r"]), reverse=True)
+    evaluated.sort(key=lambda x: (x["conviction_score"], x["est_net_r"]), reverse=True)
+
+    selected: list[dict[str, Any]] = []
+    if remaining_daily_slots > 0:
+        for cand in evaluated:
+            if cand["signal_id"] in existing_today_ids:
+                continue
+            if cand["conviction_score"] >= args.min_conviction and cand["est_net_r"] >= args.min_net_r:
+                selected.append(cand)
+                if len(selected) >= remaining_daily_slots:
+                    break
+
+        needed_for_daily_min = max(args.daily_min - (len(existing_today_ids) + len(selected)), 0)
+        if needed_for_daily_min > 0 and len(selected) < remaining_daily_slots:
+            selected_ids = {c["signal_id"] for c in selected}
+            for cand in evaluated:
+                if cand["signal_id"] in existing_today_ids or cand["signal_id"] in selected_ids:
+                    continue
+                if cand["conviction_score"] >= 53.0 and cand["est_net_r"] >= 0.90:
+                    selected.append(cand)
+                    selected_ids.add(cand["signal_id"])
+                    if len(selected) >= remaining_daily_slots or len(selected) >= (
+                        max(args.daily_min - len(existing_today_ids), 0)
+                    ):
+                        break
+
+    for c in evaluated:
+        is_sel = any(s["signal_id"] == c["signal_id"] for s in selected)
+        print(
+            f"[SCAN] {c['symbol']:8s} | {c['direction']:5s} | {c['setup']:18s} "
+            f"| score={c['conviction_score']:4.1f} | net_R={c['est_net_r']:+.3f}R "
+            f"| id={c['signal_id']} | selected={is_sel}"
+        )
+
     append_signals_csv(args.signals_file, selected)
-    write_approval_queue(args.queue_file, selected)
+    today_total = len(existing_today_ids) + len(selected)
+    write_approval_queue(args.queue_file, selected, today_total)
     send_ntfy_alert(selected)
 
     print("\n==== RESULTS ====")
-    print(f"SELECTIVE_QUEUE | count={len(selected):3d} | queue_file={args.queue_file} | approval=MANUAL")
+    print(
+        f"DAILY_SIGNALS | queued_now={len(selected):2d} | today_total={today_total:2d} "
+        f"| target={args.daily_min}-{args.daily_max} | approval=MANUAL"
+    )
     for c in selected:
         print(
             f"SIGNAL | id={c['signal_id']} | {c['symbol']:8s} | {c['direction']:5s} "
             f"| entry={c['entry']} | SL={c['stop_loss']} | TP={c['take_profit']} "
-            f"| net_R={c['est_net_r']:+.3f}R | score={c['conviction_score']:4.1f} | {c['session']}"
+            f"| net_R={c['est_net_r']:+.3f}R | score={c['conviction_score']:4.1f} | {c['setup']}"
         )
 
 
 if __name__ == "__main__":
     main()
-    
+                        
