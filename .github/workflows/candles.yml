@@ -12,6 +12,7 @@ on:
         default: yahoo
       days:
         description: "Days of hourly history (OANDA source only)"
+        type: string
         default: "1100"
 
 permissions:
@@ -22,14 +23,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: pip
+          cache: "pip"
 
-      - run: pip install -r requirements.txt
+      - name: Install dependencies
+        run: pip install --upgrade pip && pip install -r requirements.txt
 
       - name: Test candlestick patterns
         env:
@@ -40,11 +44,19 @@ jobs:
           set -o pipefail
           python candles.py --source "$SOURCE" --days "$DAYS" 2>&1 | tee candles_output.txt
 
+      - name: Upload candlestick test log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: candles-report-${{ github.run_id }}
+          path: candles_output.txt
+          if-no-files-found: warn
+
       - name: Write results to the run summary
         if: always()
         run: |
           {
-            echo "## Candlestick pattern results"
+            echo "## Candlestick pattern results (Source: ${{ inputs.source }}, Days: ${{ inputs.days }})"
             echo '```'
             if [ -f candles_output.txt ]; then
               if grep -q "==== RESULTS ====" candles_output.txt; then
