@@ -29,6 +29,14 @@ on:
         description: "Primary minimum net R after costs"
         type: string
         default: "1.10"
+      lookback_bars:
+        description: "Number of recent 1H bars to evaluate per symbol"
+        type: string
+        default: "3"
+      active_sessions_only:
+        description: "Restrict FX setups to active London/NY/Overlap sessions (true/false)"
+        type: string
+        default: "true"
       daily_min:
         description: "Target minimum signals per UTC day"
         type: string
@@ -68,6 +76,8 @@ jobs:
           CARRY_PCT: ${{ inputs.carry_drag_pct || '1.5' }}
           MIN_CONVICTION: ${{ inputs.min_conviction || '60.0' }}
           MIN_NET_R: ${{ inputs.min_net_r || '1.10' }}
+          LOOKBACK_BARS: ${{ inputs.lookback_bars || '3' }}
+          ACTIVE_SESSIONS_ONLY: ${{ inputs.active_sessions_only || 'true' }}
           DAILY_MIN: ${{ inputs.daily_min || '2' }}
           DAILY_MAX: ${{ inputs.daily_max || '5' }}
         run: |
@@ -79,6 +89,8 @@ jobs:
             --carry-drag-pct "$CARRY_PCT" \
             --min-conviction "$MIN_CONVICTION" \
             --min-net-r "$MIN_NET_R" \
+            --lookback-bars "$LOOKBACK_BARS" \
+            --active-sessions-only "$ACTIVE_SESSIONS_ONLY" \
             --daily-min "$DAILY_MIN" \
             --daily-max "$DAILY_MAX" 2>&1 | tee scan_output.txt
 
