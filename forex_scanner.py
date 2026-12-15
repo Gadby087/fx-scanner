@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-"""Forex/Crypto Scanner AI with lookback-bars, active session automation, cost model, and approval queue."""
-
 import argparse
 from datetime import datetime, timezone
 import hashlib
@@ -31,8 +29,6 @@ CONTEXT_TICKERS = {
     "gold": "GC=F",
     "btc": "BTC-USD",
 }
-
-ACTIVE_FX_SESSIONS = {"LONDON", "NEW_YORK", "LDN_NY_OVERLAP"}
 
 
 def parse_bool(value: Any, default: bool = True) -> bool:
@@ -349,8 +345,8 @@ def write_approval_queue(
 
 
 def send_ntfy_alert(candidates: list[dict[str, Any]]) -> None:
-    topic = os.getenv("NTFY_TOPIC", "").strip()
-    server = os.getenv("NTFY_SERVER", "https://ntfy.sh").rstrip("/")
+    topic = (os.getenv("NTFY_TOPIC") or "").strip()
+    server = (os.getenv("NTFY_SERVER") or "https://ntfy.sh").strip().rstrip("/")
     if not topic or not candidates:
         return
 
@@ -437,7 +433,11 @@ def main() -> None:
                 active_sessions_only=active_sessions_only,
             )
             if cand is None:
-                reason = "off-peak FX session" if (active_sessions_only and group == "FX" and not fx_session_active) else "no valid setup"
+                reason = (
+                    "off-peak FX session"
+                    if (active_sessions_only and group == "FX" and not fx_session_active)
+                    else "no valid setup"
+                )
                 print(f"[SCAN] {sym:8s}: {reason}")
                 continue
             evaluated.append(cand)
