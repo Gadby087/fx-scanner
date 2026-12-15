@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: "7,22,37,52 * * * *"
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "Optional mode override (all, scalping, intraday, selective, adaptive)"
+        required: false
+        default: "all"
 
 permissions:
   contents: read
@@ -17,28 +22,38 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: pip
+          cache: "pip"
 
-      - run: pip install -r requirements.txt
+      - name: Install dependencies
+        run: pip install --upgrade pip && pip install -r requirements.txt
 
-      - uses: actions/cache@v4
+      - name: Restore and save sent alerts state
+        uses: actions/cache@v4
         with:
           path: sent_alerts.json
-          key: alerts-${{ github.run_id }}
-          restore-keys: alerts-
+          key: alerts-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            alerts-
 
       - name: Test push (manual runs only)
         if: github.event_name == 'workflow_dispatch'
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          SCAN_MODE: ${{ inputs.mode }}
         run: python forex_scanner.py --test
 
-      - name: Scan
+      - name: Run Forex Scanner
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          SCAN_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'all' }}
+          MARKET_DATA_API_KEY: ${{ secrets.MARKET_DATA_API_KEY }}
+          MIN_WIN_PROB: "0.60"
+          MIN_RR: "2.0"
         run: python forex_scanner.py --once
