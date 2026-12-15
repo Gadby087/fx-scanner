@@ -1,0 +1,59 @@
+name: candles
+
+on:
+  workflow_dispatch:
+    inputs:
+      source:
+        description: "Data source"
+        type: choice
+        options:
+          - yahoo
+          - oanda
+        default: yahoo
+      days:
+        description: "Days of hourly history (OANDA source only)"
+        default: "1100"
+
+permissions:
+  contents: read
+
+jobs:
+  candles:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: Test candlestick patterns
+        env:
+          OANDA_TOKEN: ${{ secrets.OANDA_TOKEN }}
+          SOURCE: ${{ inputs.source }}
+          DAYS: ${{ inputs.days }}
+        run: |
+          set -o pipefail
+          python candles.py --source "$SOURCE" --days "$DAYS" 2>&1 | tee candles_output.txt
+
+      - name: Write results to the run summary
+        if: always()
+        run: |
+          {
+            echo "## Candlestick pattern results"
+            echo '```'
+            if [ -f candles_output.txt ]; then
+              if grep -q "==== RESULTS ====" candles_output.txt; then
+                sed -n '/==== RESULTS ====/,$p' candles_output.txt
+              else
+                tail -n 25 candles_output.txt
+              fi
+            else
+              echo "No output file: the script never ran."
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
