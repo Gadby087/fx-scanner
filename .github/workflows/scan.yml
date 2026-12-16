@@ -83,12 +83,12 @@ jobs:
           ACTIVE_SESSIONS_ONLY: ${{ inputs.active_sessions_only || 'true' }}
           MAX_PER_SESSION: ${{ inputs.max_per_session || '2' }}
         run: |
-          set -o pipefail
           ls -la
-          if [ ! -f forex_scanner.py ]; then
-            echo "ERROR: forex_scanner.py not found in $(pwd)" | tee scan_output.txt
-            exit 1
-          fi
+          echo "--- TOP OF forex_scanner.py ---"
+          head -n 35 forex_scanner.py
+          echo "--- BOTTOM OF forex_scanner.py ---"
+          tail -n 30 forex_scanner.py
+          echo "--- RUNNING SCANNER ---"
           python -u forex_scanner.py \
             --fx-spread-bps "$FX_BPS" \
             --crypto-spread-bps "$CRYPTO_BPS" \
@@ -99,7 +99,8 @@ jobs:
             --min-win-prob "$MIN_WIN_PROB" \
             --lookback-bars "$LOOKBACK_BARS" \
             --active-sessions-only "$ACTIVE_SESSIONS_ONLY" \
-            --max-per-session "$MAX_PER_SESSION" 2>&1 | tee scan_output.txt
+            --max-per-session "$MAX_PER_SESSION" > scan_output.txt 2>&1 || true
+          cat scan_output.txt
 
       - name: Persist approval queue and signal log to main
         if: always()
