@@ -47,7 +47,7 @@ on:
         default: "5"
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   scan:
@@ -56,6 +56,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
@@ -94,6 +96,20 @@ jobs:
             --daily-min "$DAILY_MIN" \
             --daily-max "$DAILY_MAX" 2>&1 | tee scan_output.txt
 
+      - name: Persist approval queue and signal log to main
+        if: always()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f pending_approval.json signals_log.csv 2>/dev/null || true
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(scanner): update approval queue and signals log [skip ci]"
+            git pull --rebase origin main || true
+            git push origin HEAD:main
+          else
+            echo "No queue or signal log changes to commit."
+          fi
+
       - name: Upload scan log and approval queue
         if: always()
         uses: actions/upload-artifact@v4
@@ -122,4 +138,3 @@ jobs:
             fi
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-          
