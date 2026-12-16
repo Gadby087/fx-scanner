@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Manual approval gate and trade execution handler for Forex Scanner AI."""
+"""Approval-gated trade execution handler with automatic latest/top signal selection."""
 
 import argparse
 from datetime import datetime, timezone
@@ -25,22 +25,28 @@ def parse_bool(value: Any, default: bool = True) -> bool:
     return default
 
 
-def load_candidate(
+def select_candidate(
     signal_id: str,
     queue_file: str,
     signals_file: str,
 ) -> dict[str, Any] | None:
-    target_id = signal_id.strip()
-    if not target_id:
-        return None
+    requested = (signal_id or "").strip()
+    auto_pick = requested == "" or requested.upper() in {"LATEST", "TOP", "AUTO", "NEXT"}
 
     q_path = Path(queue_file)
     if q_path.exists():
         try:
             payload = json.loads(q_path.read_text(encoding="utf-8"))
-            for item in payload.get("candidates", []):
-                if str(item.get("signal_id", "")).strip() == target_id:
-                    return dict(item)
+            candidates = payload.get("candidates", [])
+            if isinstance(candidates, list) and candidates:
+                if auto_pick:
+                    for item in candidates:
+                        if str(item.get("status", "PENDING_APPROVAL")).upper() == "PENDING_APPROVAL":
+                            return dict(item)
+                    return dict(candidates[0])
+                for item in candidates:
+                    if str(item.get("signal_id", "")).strip() == requested:
+                        return dict(item)
         except (json.JSONDecodeError, OSError):
             pass
 
@@ -48,12 +54,40 @@ def load_candidate(
     if s_path.exists():
         df = pd.read_csv(s_path)
         if not df.empty and "signal_id" in df.columns:
-            matches = df[df["signal_id"].astype(str).str.strip() == target_id]
+            if auto_pick:
+                if "status" in df.columns:
+                    pending = df[df["status"].astype(str).str.upper() == "PENDING_APPROVAL"]
+                    if not pending.empty:
+                        row = pending.iloc[-1].to_dict()
+                        return {k: (None if pd.isna(v) else v) for k, v in row.items()}
+                row = df.iloc[-1].to_dict()
+                return {k: (None if pd.isna(v) else v) for k, v in row.items()}
+
+            matches = df[df["signal_id"].astype(str).str.strip() == requested]
             if not matches.empty:
                 row = matches.iloc[-1].to_dict()
                 return {k: (None if pd.isna(v) else v) for k, v in row.items()}
 
     return None
+
+
+def update_queue_status(queue_file: str, signal_id: str, new_status: str) -> None:
+    q_path = Path(queue_file)
+    if not q_path.exists():
+        return
+    try:
+        payload = json.loads(q_path.read_text(encoding="utf-8"))
+        candidates = payload.get("candidates", [])
+        if not isinstance(candidates, list):
+            return
+        for item in candidates:
+            if str(item.get("signal_id", "")).strip() == signal_id.strip():
+                item["status"] = new_status
+                item["updated_at"] = datetime.now(timezone.utc).isoformat()
+        payload["updated_at"] = datetime.now(timezone.utc).isoformat()
+        q_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    except (json.JSONDecodeError, OSError):
+        pass
 
 
 def update_signals_log(
@@ -72,14 +106,14 @@ def update_signals_log(
     if df.empty or "signal_id" not in df.columns:
         return
 
-    if "status" not in df.columns:
-        df["status"] = "PENDING_APPROVAL"
-    if "approval_decision" not in df.columns:
-        df["approval_decision"] = ""
-    if "approved_at" not in df.columns:
-        df["approved_at"] = ""
-    if "execution_mode" not in df.columns:
-        df["execution_mode"] = ""
+    for col, default_val in [
+        ("status", "PENDING_APPROVAL"),
+        ("approval_decision", ""),
+        ("approved_at", ""),
+        ("execution_mode", ""),
+    ]:
+        if col not in df.columns:
+            df[col] = default_val
 
     mask = df["signal_id"].astype(str).str.strip() == signal_id.strip()
     df.loc[mask, "status"] = new_status
@@ -105,7 +139,7 @@ def append_execution_log(exec_log_file: str, record: dict[str, Any]) -> None:
     path.write_text(json.dumps(existing, indent=2), encoding="utf-8")
 
 
-def send_ntfy_status(message: str, title: str = "Scanner AI Execution Gate") -> None:
+def send_ntfy_status(message: str, title: str = "Scanner AI Approval Gate") -> None:
     topic = (os.getenv("NTFY_TOPIC") or "").strip()
     server = (os.getenv("NTFY_SERVER") or "https://ntfy.sh").strip().rstrip("/")
     if not topic:
@@ -125,8 +159,8 @@ def send_ntfy_status(message: str, title: str = "Scanner AI Execution Gate") -> 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Approve and execute a queued Scanner AI signal")
-    parser.add_argument("--signal-id", required=True, type=str)
-    parser.add_argument("--confirm", required=True, type=str, help="Type APPROVE to approve or REJECT to reject")
+    parser.add_argument("--signal-id", default="LATEST", type=str, help="Signal ID or LATEST/TOP for highest pending")
+    parser.add_argument("--confirm", required=True, type=str, help="Type APPROVE to approve or REJECT to decline")
     parser.add_argument("--dry-run", type=str, default="true")
     parser.add_argument("--risk-pct", type=float, default=1.0)
     parser.add_argument("--queue-file", type=str, default="pending_approval.json")
@@ -134,19 +168,27 @@ def main() -> None:
     parser.add_argument("--exec-log-file", type=str, default="execution_log.json")
     args = parser.parse_args()
 
-    signal_id = args.signal_id.strip()
+    requested_id = (args.signal_id or "LATEST").strip()
     confirm_val = args.confirm.strip().upper()
     dry_run = parse_bool(args.dry_run, default=True)
     now_iso = datetime.now(timezone.utc).isoformat()
 
-    print(f"Approval gate started at {now_iso} | signal_id={signal_id} | confirm={confirm_val} | dry_run={dry_run}")
+    print(
+        f"Approval gate started at {now_iso} | requested_id={requested_id} "
+        f"| confirm={confirm_val} | dry_run={dry_run}"
+    )
 
-    candidate = load_candidate(signal_id=signal_id, queue_file=args.queue_file, signals_file=args.signals_file)
+    candidate = select_candidate(
+        signal_id=requested_id,
+        queue_file=args.queue_file,
+        signals_file=args.signals_file,
+    )
     if candidate is None:
         print("\n==== RESULTS ====")
-        print(f"APPROVAL_RESULT | status=NOT_FOUND | signal_id={signal_id}")
+        print(f"APPROVAL_RESULT | status=NOT_FOUND | requested_id={requested_id}")
         raise SystemExit(1)
 
+    signal_id = str(candidate.get("signal_id", requested_id)).strip()
     symbol = str(candidate.get("symbol", "UNKNOWN"))
     direction = str(candidate.get("direction", "UNKNOWN"))
     entry = candidate.get("entry")
@@ -156,6 +198,7 @@ def main() -> None:
 
     if confirm_val == "REJECT":
         update_signals_log(args.signals_file, signal_id, "REJECTED", "REJECT", dry_run)
+        update_queue_status(args.queue_file, signal_id, "REJECTED")
         rec = {
             "timestamp": now_iso,
             "signal_id": signal_id,
@@ -179,6 +222,7 @@ def main() -> None:
 
     exec_status = "EXECUTED_DRY_RUN" if dry_run else "APPROVED_FOR_BROKER"
     update_signals_log(args.signals_file, signal_id, exec_status, "APPROVE", dry_run)
+    update_queue_status(args.queue_file, signal_id, exec_status)
 
     order_payload = {
         "timestamp": now_iso,
@@ -201,7 +245,6 @@ def main() -> None:
             f"| SL={sl} | TP={tp} | risk={args.risk_pct}%"
         )
     else:
-        # Place broker/execution API call here once your live execution endpoint is wired.
         print(
             f"[LIVE-HOOK] Approved order marked ready for broker: {symbol} {direction} "
             f"| entry={entry} | SL={sl} | TP={tp} | risk={args.risk_pct}%"
@@ -220,3 +263,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+    
