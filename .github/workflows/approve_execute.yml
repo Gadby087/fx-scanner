@@ -1,0 +1,87 @@
+name: approve_execute
+
+on:
+  workflow_dispatch:
+    inputs:
+      signal_id:
+        description: "Signal ID from scan summary or ntfy alert (e.g., 4e348573b2)"
+        type: string
+        required: true
+      confirm_execute:
+        description: "Type APPROVE to execute or REJECT to decline"
+        type: string
+        required: true
+        default: "APPROVE"
+      dry_run:
+        description: "Simulate execution without placing a live broker order (true/false)"
+        type: string
+        default: "true"
+      risk_pct:
+        description: "Position risk percentage for order sizing"
+        type: string
+        default: "1.0"
+
+permissions:
+  contents: read
+
+jobs:
+  approve_and_execute:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install --upgrade pip && pip install -r requirements.txt
+
+      - name: Run manual approval and execution gate
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          NTFY_SERVER: ${{ secrets.NTFY_SERVER }}
+          SIGNAL_ID: ${{ inputs.signal_id }}
+          CONFIRM_EXECUTE: ${{ inputs.confirm_execute }}
+          DRY_RUN: ${{ inputs.dry_run || 'true' }}
+          RISK_PCT: ${{ inputs.risk_pct || '1.0' }}
+        run: |
+          set -o pipefail
+          python approve_execute.py \
+            --signal-id "$SIGNAL_ID" \
+            --confirm "$CONFIRM_EXECUTE" \
+            --dry-run "$DRY_RUN" \
+            --risk-pct "$RISK_PCT" 2>&1 | tee execute_output.txt
+
+      - name: Upload execution audit artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: approve-execute-${{ github.run_id }}
+          path: |
+            execute_output.txt
+            execution_log.json
+            signals_log.csv
+          if-no-files-found: ignore
+
+      - name: Write results to run summary
+        if: always()
+        run: |
+          {
+            echo "## Approval & Execution Gate Results"
+            echo '```'
+            if [ -f execute_output.txt ]; then
+              if grep -q "==== RESULTS ====" execute_output.txt; then
+                sed -n '/==== RESULTS ====/,$p' execute_output.txt
+              else
+                tail -n 30 execute_output.txt
+              fi
+            else
+              echo "No execute_output.txt generated."
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
