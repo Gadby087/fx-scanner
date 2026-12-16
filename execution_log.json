@@ -11,5 +11,18 @@
     "risk_pct": 1.0,
     "dry_run": true,
     "status": "EXECUTED_DRY_RUN"
+  },
+  {
+    "timestamp": "2026-12-16T10:02:52.355379+00:00",
+    "signal_id": "50783366df",
+    "symbol": "USD/JPY",
+    "direction": "LONG",
+    "entry": 162.091995,
+    "stop_loss": 161.906575,
+    "take_profit": 162.462836,
+    "est_net_r": 1.807,
+    "risk_pct": 1.0,
+    "dry_run": true,
+    "status": "EXECUTED_DRY_RUN"
   }
 ]
