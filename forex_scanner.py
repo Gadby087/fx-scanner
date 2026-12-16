@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+"""Forex/Crypto Scanner AI surfacing the top 2 highest-probability setups per active session."""
+
 import argparse
 from datetime import datetime, timezone
 import hashlib
@@ -185,7 +187,7 @@ def evaluate_bar(
     )
     session_name, session_score, is_active_session = classify_session(dt_utc)
 
-    if active_sessions_only and group == "FX" and not is_active_session:
+    if active_sessions_only and not is_active_session:
         return None
 
     bull_trend = entry > ema200 and ema50 >= ema200 * 0.998 and mom4 > -0.001
@@ -241,12 +243,17 @@ def evaluate_bar(
     ) * 100.0
     conviction_score = round(float(np.clip(raw_conviction, 0.0, 99.9)), 1)
 
+    # Estimated win probability (%) combining conviction, session edge, and cost-adjusted R
+    raw_win_prob = 44.0 + (conviction_score - 50.0) * 0.42 + max(est_net_r - 1.0, 0.0) * 4.5
+    win_prob_pct = round(float(np.clip(raw_win_prob, 45.0, 88.0)), 1)
+
     bar_ts = str(df.index[idx_pos])
     signal_id = hashlib.sha256(f"{symbol}|{bar_ts}|{direction}".encode("utf-8")).hexdigest()[:10]
 
     return {
         "signal_id": signal_id,
         "created_at": datetime.now(timezone.utc).isoformat(),
+        "utc_date": dt_utc.strftime("%Y-%m-%d"),
         "bar_timestamp": bar_ts,
         "session": session_name,
         "active_session": is_active_session,
@@ -258,6 +265,7 @@ def evaluate_bar(
         "stop_loss": round(stop_loss, 6),
         "take_profit": round(take_profit, 6),
         "est_net_r": round(est_net_r, 3),
+        "win_prob_pct": win_prob_pct,
         "conviction_score": conviction_score,
         "approval_required": True,
         "status": "PENDING_APPROVAL",
@@ -293,7 +301,8 @@ def evaluate_lookback(
         )
         if cand is None:
             continue
-        if best_cand is None or (cand["conviction_score"], cand["est_net_r"]) > (
+        if best_cand is None or (cand["win_prob_pct"], cand["conviction_score"], cand["est_net_r"]) > (
+            best_cand["win_prob_pct"],
             best_cand["conviction_score"],
             best_cand["est_net_r"],
         ):
@@ -302,15 +311,25 @@ def evaluate_lookback(
     return best_cand
 
 
-def load_today_signal_ids(signals_file: str, today_utc: str) -> set[str]:
+def load_session_alert_history(
+    signals_file: str,
+    today_utc: str,
+    session_name: str,
+) -> tuple[set[str], int]:
     path = Path(signals_file)
     if not path.exists():
-        return set()
+        return set(), 0
     df = pd.read_csv(path)
-    if df.empty or "created_at" not in df.columns or "signal_id" not in df.columns:
-        return set()
-    today_rows = df[df["created_at"].astype(str).str.startswith(today_utc)]
-    return set(today_rows["signal_id"].astype(str).tolist())
+    if df.empty or "signal_id" not in df.columns:
+        return set(), 0
+
+    all_ids = set(df["signal_id"].astype(str).tolist())
+    if "session" not in df.columns:
+        return all_ids, 0
+
+    date_col = df["utc_date"].astype(str) if "utc_date" in df.columns else df["created_at"].astype(str)
+    session_rows = df[date_col.str.startswith(today_utc) & (df["session"].astype(str) == session_name)]
+    return all_ids, len(session_rows)
 
 
 def append_signals_csv(path_str: str, candidates: list[dict[str, Any]]) -> None:
@@ -329,22 +348,25 @@ def append_signals_csv(path_str: str, candidates: list[dict[str, Any]]) -> None:
 def write_approval_queue(
     path_str: str,
     candidates: list[dict[str, Any]],
-    today_total: int,
+    session_total: int,
     current_session: str,
-    fx_session_active: bool,
+    session_active: bool,
+    max_per_session: int,
 ) -> None:
     payload = {
         "updated_at": datetime.now(timezone.utc).isoformat(),
-        "policy": "MANUAL_APPROVAL_REQUIRED",
+        "policy": "MANUAL_APPROVAL_REQUIRED_TOP_PER_ACTIVE_SESSION",
         "current_utc_session": current_session,
-        "fx_session_active": fx_session_active,
-        "daily_signal_count_utc": today_total,
+        "active_session_window": session_active,
+        "max_per_session": max_per_session,
+        "session_signal_count_utc": session_total,
+        "daily_limit_enabled": False,
         "candidates": candidates,
     }
     Path(path_str).write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 
-def send_ntfy_alert(candidates: list[dict[str, Any]]) -> None:
+def send_ntfy_alert(candidates: list[dict[str, Any]], session_name: str) -> None:
     topic = (os.getenv("NTFY_TOPIC") or "").strip()
     server = (os.getenv("NTFY_SERVER") or "https://ntfy.sh").strip().rstrip("/")
     if not topic or not candidates:
@@ -352,15 +374,15 @@ def send_ntfy_alert(candidates: list[dict[str, Any]]) -> None:
 
     lines = [
         f"[{c['signal_id']}] {c['symbol']} {c['direction']} @ {c['entry']} "
-        f"(SL {c['stop_loss']}, TP {c['take_profit']}, NetR {c['est_net_r']:+.2f}R, "
-        f"Score {c['conviction_score']}, {c['session']})"
+        f"(Win% {c['win_prob_pct']:.1f}%, SL {c['stop_loss']}, TP {c['take_profit']}, "
+        f"NetR {c['est_net_r']:+.2f}R, Score {c['conviction_score']})"
         for c in candidates
     ]
-    body = "High-quality daily setups awaiting your approval:\n" + "\n".join(lines)
+    body = f"Top {len(candidates)} high-probability setup(s) for {session_name}:\n" + "\n".join(lines)
     headers = {
-        "Title": f"Forex Scanner AI: {len(candidates)} Signal(s) Ready",
+        "Title": f"Scanner AI ({session_name}): {len(candidates)} Top Setup(s)",
         "Priority": "high",
-        "Tags": "chart_with_upwards_trend,lock",
+        "Tags": "chart_with_upwards_trend,fire",
     }
     try:
         resp = requests.post(f"{server}/{topic}", data=body.encode("utf-8"), headers=headers, timeout=15)
@@ -371,38 +393,45 @@ def send_ntfy_alert(candidates: list[dict[str, Any]]) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Forex/Crypto Scanner AI (2-5 daily signals target)")
+    parser = argparse.ArgumentParser(
+        description="Forex/Crypto Scanner AI (top highest-probability setups per active session)"
+    )
     parser.add_argument("--fx-spread-bps", type=float, default=1.5)
     parser.add_argument("--crypto-spread-bps", type=float, default=11.0)
     parser.add_argument("--slippage-bps", type=float, default=0.5)
     parser.add_argument("--carry-drag-pct", type=float, default=1.5)
-    parser.add_argument("--min-conviction", type=float, default=60.0)
-    parser.add_argument("--min-net-r", type=float, default=1.10)
+    parser.add_argument("--min-conviction", type=float, default=55.0)
+    parser.add_argument("--min-net-r", type=float, default=1.00)
+    parser.add_argument("--min-win-prob", type=float, default=52.0)
     parser.add_argument("--lookback-bars", type=int, default=3)
     parser.add_argument("--active-sessions-only", type=str, default="true")
-    parser.add_argument("--daily-min", type=int, default=2)
-    parser.add_argument("--daily-max", type=int, default=5)
+    parser.add_argument("--max-per-session", type=int, default=2)
     parser.add_argument("--signals-file", type=str, default="signals_log.csv")
     parser.add_argument("--queue-file", type=str, default="pending_approval.json")
     args = parser.parse_args()
 
     active_sessions_only = parse_bool(args.active_sessions_only, default=True)
     lookback_bars = max(int(args.lookback_bars), 1)
+    max_per_session = max(int(args.max_per_session), 1)
 
     now_utc = datetime.now(timezone.utc)
     today_str = now_utc.strftime("%Y-%m-%d")
-    current_session, _, fx_session_active = classify_session(now_utc)
-    existing_today_ids = load_today_signal_ids(args.signals_file, today_str)
-    remaining_daily_slots = max(args.daily_max - len(existing_today_ids), 0)
+    current_session, _, session_active = classify_session(now_utc)
+    seen_signal_ids, session_logged_count = load_session_alert_history(
+        signals_file=args.signals_file,
+        today_utc=today_str,
+        session_name=current_session,
+    )
+    remaining_session_slots = max(max_per_session - session_logged_count, 0)
 
     print(f"Forex Scanner AI started at {now_utc.isoformat()} | UTC Date: {today_str}")
     print(
-        f"Session check: now={current_session} (FX active={fx_session_active}) "
+        f"Session: {current_session} (active={session_active}) "
         f"| active_sessions_only={active_sessions_only} | lookback_bars={lookback_bars}"
     )
     print(
-        f"Daily target: {args.daily_min}-{args.daily_max} signals/day "
-        f"| Already logged today: {len(existing_today_ids)} | Remaining slots today: {remaining_daily_slots}"
+        f"Session quota: top {max_per_session} per active session (no daily cap) "
+        f"| Logged in {current_session} today: {session_logged_count} | Remaining slots: {remaining_session_slots}"
     )
 
     context_dfs: dict[str, pd.DataFrame] = {}
@@ -412,85 +441,85 @@ def main() -> None:
             context_dfs[ctx_key] = ctx_df
 
     evaluated: list[dict[str, Any]] = []
-    for group, mapping, bps in [
-        ("FX", FX_SYMBOLS, args.fx_spread_bps),
-        ("CRYPTO", CRYPTO_SYMBOLS, args.crypto_spread_bps),
-    ]:
-        for sym, ticker in mapping.items():
-            df = fetch_1h(ticker, period="60d")
-            if df.empty:
-                print(f"[SCAN] {sym:8s}: no data")
-                continue
-            cand = evaluate_lookback(
-                symbol=sym,
-                group=group,
-                df=df,
-                context_dfs=context_dfs,
-                lookback_bars=lookback_bars,
-                spread_bps=bps,
-                slippage_bps=args.slippage_bps,
-                carry_drag_pct=args.carry_drag_pct,
-                active_sessions_only=active_sessions_only,
-            )
-            if cand is None:
-                reason = (
-                    "off-peak FX session"
-                    if (active_sessions_only and group == "FX" and not fx_session_active)
-                    else "no valid setup"
+    if active_sessions_only and not session_active:
+        print(f"[SESSION] Outside active session windows ({current_session}); skipping new alerts.")
+    else:
+        for group, mapping, bps in [
+            ("FX", FX_SYMBOLS, args.fx_spread_bps),
+            ("CRYPTO", CRYPTO_SYMBOLS, args.crypto_spread_bps),
+        ]:
+            for sym, ticker in mapping.items():
+                df = fetch_1h(ticker, period="60d")
+                if df.empty:
+                    print(f"[SCAN] {sym:8s}: no data")
+                    continue
+                cand = evaluate_lookback(
+                    symbol=sym,
+                    group=group,
+                    df=df,
+                    context_dfs=context_dfs,
+                    lookback_bars=lookback_bars,
+                    spread_bps=bps,
+                    slippage_bps=args.slippage_bps,
+                    carry_drag_pct=args.carry_drag_pct,
+                    active_sessions_only=active_sessions_only,
                 )
-                print(f"[SCAN] {sym:8s}: {reason}")
-                continue
-            evaluated.append(cand)
+                if cand is None:
+                    print(f"[SCAN] {sym:8s}: no valid setup")
+                    continue
+                evaluated.append(cand)
 
-    evaluated.sort(key=lambda x: (x["conviction_score"], x["est_net_r"]), reverse=True)
+    evaluated.sort(
+        key=lambda x: (x["win_prob_pct"], x["conviction_score"], x["est_net_r"]),
+        reverse=True,
+    )
 
     selected: list[dict[str, Any]] = []
-    if remaining_daily_slots > 0:
+    if remaining_session_slots > 0 and (not active_sessions_only or session_active):
         for cand in evaluated:
-            if cand["signal_id"] in existing_today_ids:
+            if cand["signal_id"] in seen_signal_ids:
                 continue
-            if cand["conviction_score"] >= args.min_conviction and cand["est_net_r"] >= args.min_net_r:
+            if (
+                cand["win_prob_pct"] >= args.min_win_prob
+                and cand["conviction_score"] >= args.min_conviction
+                and cand["est_net_r"] >= args.min_net_r
+            ):
                 selected.append(cand)
-                if len(selected) >= remaining_daily_slots:
+                seen_signal_ids.add(cand["signal_id"])
+                if len(selected) >= remaining_session_slots:
                     break
-
-        needed_for_daily_min = max(args.daily_min - (len(existing_today_ids) + len(selected)), 0)
-        if needed_for_daily_min > 0 and len(selected) < remaining_daily_slots:
-            selected_ids = {c["signal_id"] for c in selected}
-            for cand in evaluated:
-                if cand["signal_id"] in existing_today_ids or cand["signal_id"] in selected_ids:
-                    continue
-                if cand["conviction_score"] >= 53.0 and cand["est_net_r"] >= 0.90:
-                    selected.append(cand)
-                    selected_ids.add(cand["signal_id"])
-                    if len(selected) >= remaining_daily_slots or len(selected) >= (
-                        max(args.daily_min - len(existing_today_ids), 0)
-                    ):
-                        break
 
     for c in evaluated:
         is_sel = any(s["signal_id"] == c["signal_id"] for s in selected)
         print(
             f"[SCAN] {c['symbol']:8s} | {c['direction']:5s} | {c['session']:14s} "
-            f"| {c['setup']:18s} | score={c['conviction_score']:4.1f} | net_R={c['est_net_r']:+.3f}R "
-            f"| id={c['signal_id']} | selected={is_sel}"
+            f"| {c['setup']:18s} | win%={c['win_prob_pct']:4.1f}% | score={c['conviction_score']:4.1f} "
+            f"| net_R={c['est_net_r']:+.3f}R | id={c['signal_id']} | selected={is_sel}"
         )
 
     append_signals_csv(args.signals_file, selected)
-    today_total = len(existing_today_ids) + len(selected)
-    write_approval_queue(args.queue_file, selected, today_total, current_session, fx_session_active)
-    send_ntfy_alert(selected)
+    session_total = session_logged_count + len(selected)
+    write_approval_queue(
+        path_str=args.queue_file,
+        candidates=selected,
+        session_total=session_total,
+        current_session=current_session,
+        session_active=session_active,
+        max_per_session=max_per_session,
+    )
+    send_ntfy_alert(selected, current_session)
 
     print("\n==== RESULTS ====")
     print(
-        f"DAILY_SIGNALS | queued_now={len(selected):2d} | today_total={today_total:2d} "
-        f"| target={args.daily_min}-{args.daily_max} | session={current_session} | approval=MANUAL"
+        f"SESSION_SIGNALS | queued_now={len(selected):2d} | session_total={session_total:2d} "
+        f"| max_per_session={max_per_session} | session={current_session} | daily_cap=NONE | approval=MANUAL"
     )
     for c in selected:
         print(
             f"SIGNAL | id={c['signal_id']} | {c['symbol']:8s} | {c['direction']:5s} "
-            f"| entry={c['entry']} | SL={c['stop_loss']} | TP={c['take_profit']} "
-            f"| net_R={c['est_net_r']:+.3f}R | score={c['conviction_score']:4.1f} | {c['session']} | {c['setup']}"
+            f"| win%={c['win_prob_pct']:4.1f}% | entry={c['entry']} | SL={c['stop_loss']} "
+            f"| TP={c['take_profit']} | net_R={c['est_net_r']:+.3f}R | score={c['conviction_score']:4.1f} "
+            f"| {c['session']} | {c['setup']}"
         )
 
 
