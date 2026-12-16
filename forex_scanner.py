@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Forex/Crypto Scanner AI prioritizing trend-aligned pullbacks & rejections with BOS/CHOCH/FVG/Sweep/OB/VP."""
+"""Forex/Crypto Scanner AI with marked-up live chart alerts (BOS, CHOCH, OB, FVG, POC, Sweep, Entry/SL/TP)."""
 
 import argparse
 from datetime import datetime, timezone
@@ -10,6 +10,11 @@ from pathlib import Path
 import sys
 from typing import Any
 
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.dates as mdates
+from matplotlib.patches import Rectangle
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import requests
@@ -78,7 +83,7 @@ def compute_volume_profile_metrics(
     atr: float,
     bins: int = 24,
 ) -> dict[str, float]:
-    """Build rolling volume-at-price profile to find POC, Value Area bounds, and HVN friction."""
+    """Build rolling volume-at-price profile to find POC and HVN friction."""
     if len(closes) < 20 or atr <= 0:
         return {"poc": current_price, "vp_score": 0.50, "hvn_conflict": 0.0}
 
@@ -254,7 +259,7 @@ def get_macro_alignment(
 def detect_smc_and_pullback_rejection(
     df: pd.DataFrame, idx_pos: int, direction: str, atr: float, entry: float
 ) -> dict[str, Any]:
-    """Evaluate BOS, CHOCH, Liquidity Sweep, Valid OB, FVG, Pullback quality, and Rejection quality."""
+    """Evaluate BOS, CHOCH, Liquidity Sweep, Valid OB, FVG, Pullback & Rejection with exact coordinates."""
     row = df.iloc[idx_pos]
     prev1 = df.iloc[idx_pos - 1] if idx_pos >= 1 else row
 
@@ -292,12 +297,19 @@ def detect_smc_and_pullback_rejection(
     ob_anchor_price: float | None = None
     invalidation_price: float | None = None
 
+    # Coordinates for visual chart annotations
+    ob_zone: dict[str, Any] | None = None
+    fvg_zone: dict[str, Any] | None = None
+    sweep_point: dict[str, Any] | None = None
+    structure_level: float | None = None
+
     pullback_valid = False
     rejection_valid = False
     pullback_quality = 0.0
     rejection_quality = 0.0
 
     if direction == "LONG":
+        structure_level = swing_high
         bos = entry > swing_high
         choch = (
             float(prev1["Close"]) < float(prev1["ema200"]) or swing_high < prev_swing_high
@@ -306,6 +318,10 @@ def detect_smc_and_pullback_rejection(
         swept_low = min(low_px, float(prev1["Low"])) < min(swing_low, prev_swing_low)
         reclaimed = entry > swing_low and entry > open_px
         liq_sweep = swept_low and reclaimed
+        if liq_sweep:
+            sweep_idx = idx_pos if low_px <= float(prev1["Low"]) else idx_pos - 1
+            sweep_px = min(low_px, float(prev1["Low"]))
+            sweep_point = {"idx": sweep_idx, "price": sweep_px, "level": swing_low}
 
         look_start = max(idx_pos - 8, 1)
         for k in range(idx_pos - 1, look_start - 1, -1):
@@ -322,6 +338,7 @@ def detect_smc_and_pullback_rejection(
             if is_bear_candle and impulse_after and not_blown_through and touching_or_above:
                 valid_ob = True
                 ob_anchor_price = ob_low
+                ob_zone = {"start_idx": k, "low": ob_low, "high": ob_high}
                 break
 
         for k in range(max(idx_pos - 3, 2), idx_pos + 1):
@@ -331,9 +348,9 @@ def detect_smc_and_pullback_rejection(
                 fvg_high = float(k_row["bull_fvg_high"])
                 if entry >= fvg_low and low_px <= fvg_high + atr * 0.25:
                     fvg_present = True
+                    fvg_zone = {"start_idx": max(k - 2, 0), "low": fvg_low, "high": fvg_high}
                     break
 
-        # Valid trend pullback: retraced into EMA20-EMA50 / demand / OB / FVG zone and held above EMA200
         in_pullback_zone = (
             low_px <= max(ema20, ema50) + atr * 0.25
             and entry >= min(ema20, ema50) - atr * 0.45
@@ -355,7 +372,6 @@ def detect_smc_and_pullback_rejection(
                 )
             )
 
-        # Valid trend rejection: strong lower wick or sweep+reclaim rejecting downward pressure in an uptrend
         strong_lower_wick = lower_wick_ratio >= 0.42 and entry > open_px and entry > ema200
         if (strong_lower_wick or liq_sweep) and (
             valid_ob or fvg_present or low_px <= ema50 + atr * 0.35
@@ -377,6 +393,7 @@ def detect_smc_and_pullback_rejection(
         )
 
     else:  # SHORT
+        structure_level = swing_low
         bos = entry < swing_low
         choch = (
             float(prev1["Close"]) > float(prev1["ema200"]) or swing_low > prev_swing_low
@@ -387,6 +404,10 @@ def detect_smc_and_pullback_rejection(
         )
         reclaimed_short = entry < swing_high and entry < open_px
         liq_sweep = swept_high and reclaimed_short
+        if liq_sweep:
+            sweep_idx = idx_pos if high_px >= float(prev1["High"]) else idx_pos - 1
+            sweep_px = max(high_px, float(prev1["High"]))
+            sweep_point = {"idx": sweep_idx, "price": sweep_px, "level": swing_high}
 
         look_start = max(idx_pos - 8, 1)
         for k in range(idx_pos - 1, look_start - 1, -1):
@@ -403,6 +424,7 @@ def detect_smc_and_pullback_rejection(
             if is_bull_candle and impulse_down and not_blown_through and touching_or_below:
                 valid_ob = True
                 ob_anchor_price = ob_high
+                ob_zone = {"start_idx": k, "low": ob_low, "high": ob_high}
                 break
 
         for k in range(max(idx_pos - 3, 2), idx_pos + 1):
@@ -412,6 +434,7 @@ def detect_smc_and_pullback_rejection(
                 fvg_high = float(k_row["bear_fvg_high"])
                 if entry <= fvg_high and high_px >= fvg_low - atr * 0.25:
                     fvg_present = True
+                    fvg_zone = {"start_idx": max(k - 2, 0), "low": fvg_low, "high": fvg_high}
                     break
 
         in_pullback_zone = (
@@ -504,7 +527,239 @@ def detect_smc_and_pullback_rejection(
         "invalidation_price": invalidation_price,
         "body_ratio": body_ratio,
         "confirmations": confirmations,
+        "chart_meta": {
+            "idx_pos": idx_pos,
+            "structure_level": structure_level,
+            "ob_zone": ob_zone,
+            "fvg_zone": fvg_zone,
+            "sweep_point": sweep_point,
+        },
     }
+
+
+def render_signal_chart(
+    df: pd.DataFrame, cand: dict[str, Any], out_dir: str = "charts"
+) -> str | None:
+    """Render annotated dark-mode candlestick chart showing BOS/CHOCH, OB, FVG, POC, Sweep, Entry, SL & TP."""
+    try:
+        Path(out_dir).mkdir(parents=True, exist_ok=True)
+        meta = cand.get("_chart_meta", {})
+        sig_idx = int(meta.get("idx_pos", len(df) - 1))
+
+        end_idx = min(len(df), sig_idx + 2)
+        start_idx = max(0, end_idx - 48)
+        sub = df.iloc[start_idx:end_idx].copy()
+        if sub.empty:
+            return None
+
+        n_bars = len(sub)
+        x = np.arange(n_bars)
+        sig_rel_x = max(0, min(n_bars - 1, sig_idx - start_idx))
+
+        fig, ax = plt.subplots(figsize=(11.5, 6.2), dpi=150)
+        fig.patch.set_facecolor("#0f172a")
+        ax.set_facecolor("#0f172a")
+
+        # Plot candlesticks
+        opens = sub["Open"].to_numpy(dtype=float)
+        highs = sub["High"].to_numpy(dtype=float)
+        lows = sub["Low"].to_numpy(dtype=float)
+        closes = sub["Close"].to_numpy(dtype=float)
+
+        for i in range(n_bars):
+            bull = closes[i] >= opens[i]
+            color = "#22c55e" if bull else "#ef4444"
+            ax.plot([i, i], [lows[i], highs[i]], color=color, linewidth=1.1, zorder=3)
+            body_bottom = min(opens[i], closes[i])
+            body_h = max(abs(closes[i] - opens[i]), (highs[i] - lows[i]) * 0.03 + 1e-9)
+            rect = Rectangle(
+                (i - 0.32, body_bottom),
+                0.64,
+                body_h,
+                facecolor=color,
+                edgecolor=color,
+                zorder=4,
+            )
+            ax.add_patch(rect)
+
+        # EMAs for trend context
+        if "ema20" in sub.columns:
+            ax.plot(x, sub["ema20"].to_numpy(dtype=float), color="#38bdf8", linewidth=1.1, alpha=0.85, label="EMA 20")
+        if "ema50" in sub.columns:
+            ax.plot(x, sub["ema50"].to_numpy(dtype=float), color="#f59e0b", linewidth=1.1, alpha=0.85, label="EMA 50")
+
+        # Order Block (OB) zone
+        ob_zone = meta.get("ob_zone")
+        if ob_zone:
+            ob_x0 = max(0, int(ob_zone["start_idx"]) - start_idx)
+            ob_low = float(ob_zone["low"])
+            ob_high = float(ob_zone["high"])
+            ob_rect = Rectangle(
+                (ob_x0, ob_low),
+                max(1, n_bars - 1 - ob_x0 + 0.6),
+                max(ob_high - ob_low, 1e-9),
+                facecolor="#a855f7",
+                edgecolor="#c084fc",
+                alpha=0.22,
+                linestyle="--",
+                linewidth=1.0,
+                zorder=2,
+            )
+            ax.add_patch(ob_rect)
+            ax.text(
+                ob_x0 + 0.2,
+                ob_high,
+                f" OB ({ob_low:.5g} - {ob_high:.5g})",
+                color="#e9d5ff",
+                fontsize=8,
+                fontweight="bold",
+                va="bottom",
+            )
+
+        # Fair Value Gap (FVG) zone
+        fvg_zone = meta.get("fvg_zone")
+        if fvg_zone:
+            fvg_x0 = max(0, int(fvg_zone["start_idx"]) - start_idx)
+            fvg_low = float(fvg_zone["low"])
+            fvg_high = float(fvg_zone["high"])
+            fvg_rect = Rectangle(
+                (fvg_x0, fvg_low),
+                max(1, n_bars - 1 - fvg_x0 + 0.6),
+                max(fvg_high - fvg_low, 1e-9),
+                facecolor="#06b6d4",
+                edgecolor="#22d3ee",
+                alpha=0.18,
+                linestyle=":",
+                linewidth=1.0,
+                zorder=2,
+            )
+            ax.add_patch(fvg_rect)
+            ax.text(
+                fvg_x0 + 0.2,
+                fvg_low,
+                " FVG",
+                color="#67e8f9",
+                fontsize=8,
+                fontweight="bold",
+                va="top",
+            )
+
+        # BOS / CHOCH structure line
+        struct_lvl = meta.get("structure_level")
+        has_bos = "BOS" in cand.get("confirmations", "")
+        has_choch = "CHOCH" in cand.get("confirmations", "")
+        if struct_lvl is not None and (has_bos or has_choch):
+            struct_lbl = "BOS + CHOCH" if (has_bos and has_choch) else ("BOS" if has_bos else "CHOCH")
+            line_x0 = max(0, sig_rel_x - 16)
+            ax.plot(
+                [line_x0, n_bars - 0.5],
+                [float(struct_lvl), float(struct_lvl)],
+                color="#f472b6",
+                linestyle="-.",
+                linewidth=1.2,
+                zorder=5,
+            )
+            ax.text(
+                line_x0 + 0.2,
+                float(struct_lvl),
+                f" {struct_lbl} ({float(struct_lvl):.5g})",
+                color="#f9a8d4",
+                fontsize=8,
+                fontweight="bold",
+                va="bottom",
+            )
+
+        # Liquidity Sweep marker
+        sweep_pt = meta.get("sweep_point")
+        if sweep_pt:
+            sw_x = max(0, min(n_bars - 1, int(sweep_pt["idx"]) - start_idx))
+            sw_px = float(sweep_pt["price"])
+            is_long = cand["direction"] == "LONG"
+            ax.scatter(
+                [sw_x],
+                [sw_px],
+                color="#facc15",
+                s=65,
+                marker="v" if not is_long else "^",
+                zorder=6,
+            )
+            ax.annotate(
+                "LIQ SWEEP",
+                xy=(sw_x, sw_px),
+                xytext=(sw_x, sw_px),
+                color="#fde047",
+                fontsize=8,
+                fontweight="bold",
+                ha="center",
+                va="top" if is_long else "bottom",
+            )
+
+        # Volume Profile POC line
+        poc = float(cand["poc"])
+        ax.axhline(poc, color="#fb923c", linestyle=":", linewidth=1.25, alpha=0.9, zorder=3)
+        ax.text(
+            0.3,
+            poc,
+            f" VP POC: {poc:.5g}",
+            color="#fdba74",
+            fontsize=8,
+            fontweight="bold",
+            va="bottom",
+        )
+
+        # Entry, Stop Loss, Take Profit levels
+        entry = float(cand["entry"])
+        sl = float(cand["stop_loss"])
+        tp = float(cand["take_profit"])
+
+        ax.axhline(entry, color="#e2e8f0", linestyle="-", linewidth=1.3, zorder=5)
+        ax.axhline(sl, color="#f43f5e", linestyle="--", linewidth=1.3, zorder=5)
+        ax.axhline(tp, color="#10b981", linestyle="--", linewidth=1.3, zorder=5)
+
+        ax.scatter([sig_rel_x], [entry], color="#38bdf8", s=75, zorder=7)
+
+        right_x = n_bars - 0.4
+        ax.text(right_x, entry, f" ENTRY {entry:.5g}", color="#f8fafc", fontsize=8.5, fontweight="bold", va="center")
+        ax.text(right_x, sl, f" SL {sl:.5g}", color="#fda4af", fontsize=8.5, fontweight="bold", va="center")
+        ax.text(right_x, tp, f" TP {tp:.5g}", color="#6ee7b7", fontsize=8.5, fontweight="bold", va="center")
+
+        # Format axes & title
+        tick_step = max(1, n_bars // 8)
+        tick_positions = list(range(0, n_bars, tick_step))
+        tick_labels = [
+            to_utc_datetime(sub.index[idx]).strftime("%m-%d %H:%M")
+            for idx in tick_positions
+        ]
+        ax.set_xticks(tick_positions)
+        ax.set_xticklabels(tick_labels, color="#94a3b8", fontsize=8)
+        ax.tick_params(axis="y", colors="#94a3b8", labelsize=8)
+        ax.set_xlim(-0.8, n_bars + 4.8)
+
+        all_levels = [lows.min(), highs.max(), entry, sl, tp, poc]
+        y_min, y_max = min(all_levels), max(all_levels)
+        pad = max((y_max - y_min) * 0.08, 1e-6)
+        ax.set_ylim(y_min - pad, y_max + pad)
+
+        ax.grid(True, color="#1e293b", linestyle="-", linewidth=0.6, alpha=0.8)
+        for spine in ax.spines.values():
+            spine.set_color("#334155")
+
+        title = (
+            f"{cand['symbol']} {cand['direction']} | {cand['setup']} | "
+            f"Win {cand['win_prob_pct']:.1f}% | NetR {cand['est_net_r']:+.2f}R | "
+            f"Score {cand['conviction_score']} ({cand['session']})"
+        )
+        ax.set_title(title, color="#f8fafc", fontsize=10, fontweight="bold", pad=10)
+
+        safe_sym = cand["symbol"].replace("/", "_")
+        out_path = Path(out_dir) / f"{safe_sym}_{cand['signal_id']}.png"
+        plt.tight_layout()
+        fig.savefig(out_path, facecolor=fig.get_facecolor(), bbox_inches="tight")
+        plt.close(fig)
+        return str(out_path)
+    except Exception as exc:
+        log(f"[CHART_WARN] Could not render chart for {cand.get('symbol')}: {exc}")
+        return None
 
 
 def evaluate_bar(
@@ -549,7 +804,6 @@ def evaluate_bar(
     if active_sessions_only and not is_active_session:
         return None
 
-    # Active trend alignment: price and moving averages ordered with non-adverse slope
     bull_trend = (
         entry > ema200
         and ema20 >= ema50 * 0.998
@@ -608,7 +862,6 @@ def evaluate_bar(
         atr=atr,
     )
 
-    # Stop loss anchored to valid invalidation/OB boundary with ATR buffer, bounded for tradeability
     inv_px = setup_data["invalidation_price"]
     if inv_px is not None:
         raw_dist = (
@@ -715,6 +968,7 @@ def evaluate_bar(
         "conviction_score": conviction_score,
         "approval_required": True,
         "status": "PENDING_APPROVAL",
+        "_chart_meta": setup_data["chart_meta"],
     }
 
 
@@ -806,11 +1060,16 @@ def should_alert_candidate(
     return win_gain >= 3.0 or conv_gain >= 5.0
 
 
+def strip_internal_fields(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [{k: v for k, v in c.items() if not k.startswith("_")} for c in candidates]
+
+
 def append_signals_csv(path_str: str, candidates: list[dict[str, Any]]) -> None:
-    if not candidates:
+    clean = strip_internal_fields(candidates)
+    if not clean:
         return
     path = Path(path_str)
-    df_new = pd.DataFrame(candidates)
+    df_new = pd.DataFrame(clean)
     if path.exists():
         try:
             df_old = pd.read_csv(path)
@@ -829,6 +1088,7 @@ def write_approval_queue(
     session_active: bool,
     max_per_session: int,
 ) -> None:
+    clean = strip_internal_fields(candidates)
     payload = {
         "updated_at": datetime.now(timezone.utc).isoformat(),
         "policy": "MANUAL_APPROVAL_REQUIRED_TOP_PER_ACTIVE_SESSION",
@@ -847,7 +1107,7 @@ def write_approval_queue(
         "max_per_session": max_per_session,
         "daily_limit_enabled": False,
         "session_run_lockout_enabled": False,
-        "candidates": candidates,
+        "candidates": clean,
     }
     Path(path_str).write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
@@ -862,34 +1122,52 @@ def send_ntfy_alert(candidates: list[dict[str, Any]], session_name: str) -> None
         log("[NTFY] NTFY_TOPIC not set; skipping push alert.")
         return
 
-    lines = [
-        f"[{c['signal_id']}] {c['symbol']} {c['direction']} ({c['setup']}) | Win {c['win_prob_pct']:.1f}% | "
-        f"Entry {c['entry']} | SL {c['stop_loss']} | TP {c['take_profit']} | "
-        f"NetR {c['est_net_r']:+.2f}R | Score {c['conviction_score']} | Bar {c['bar_timestamp']} ({c['bar_age_hours']}h)"
-        for c in candidates
-    ]
-    body = (
-        f"Top {len(candidates)} trend pullback/rejection setup(s) [{session_name}]:\n"
-        + "\n".join(lines)
-    )
-    headers = {
-        "Title": f"Scanner AI ({session_name}): {len(candidates)} Top Setup(s)",
-        "Priority": "high",
-        "Tags": "chart_with_upwards_trend,fire",
-    }
-    try:
-        resp = requests.post(
-            f"{server}/{topic}", data=body.encode("utf-8"), headers=headers, timeout=15
+    for c in candidates:
+        summary_msg = (
+            f"[{c['signal_id']}] {c['symbol']} {c['direction']} ({c['setup']}) | "
+            f"Win {c['win_prob_pct']:.1f}% | Entry {c['entry']} | SL {c['stop_loss']} | "
+            f"TP {c['take_profit']} | POC {c['poc']} | NetR {c['est_net_r']:+.2f}R | "
+            f"Score {c['conviction_score']} | Bar {c['bar_timestamp']} ({c['bar_age_hours']}h)"
         )
-        resp.raise_for_status()
-        log(f"[NTFY] Sent alert to '{server}/{topic}' for {len(candidates)} signal(s).")
-    except requests.RequestException as exc:
-        log(f"[NTFY_WARN] Failed to send alert: {exc}")
+        chart_path = c.get("chart_path")
+        headers = {
+            "Title": f"{c['symbol']} {c['direction']} ({session_name}) - Win {c['win_prob_pct']:.1f}%",
+            "Priority": "high",
+            "Tags": "chart_with_upwards_trend,fire",
+        }
+        try:
+            if chart_path and Path(chart_path).exists():
+                headers["Filename"] = Path(chart_path).name
+                headers["Message"] = summary_msg
+                with open(chart_path, "rb") as img_fh:
+                    resp = requests.put(
+                        f"{server}/{topic}",
+                        data=img_fh,
+                        headers=headers,
+                        timeout=25,
+                    )
+                resp.raise_for_status()
+                log(
+                    f"[NTFY] Sent annotated chart alert for {c['symbol']} [{c['signal_id']}] to '{server}/{topic}'."
+                )
+            else:
+                resp = requests.post(
+                    f"{server}/{topic}",
+                    data=summary_msg.encode("utf-8"),
+                    headers=headers,
+                    timeout=15,
+                )
+                resp.raise_for_status()
+                log(
+                    f"[NTFY] Sent text alert for {c['symbol']} [{c['signal_id']}] to '{server}/{topic}'."
+                )
+        except requests.RequestException as exc:
+            log(f"[NTFY_WARN] Failed to send alert for {c['symbol']}: {exc}")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Forex/Crypto Scanner AI recognizing trend pullbacks & rejections with BOS/CHOCH/FVG/Sweep/OB/VP"
+        description="Forex/Crypto Scanner AI with marked-up live chart alerts"
     )
     parser.add_argument("--fx-spread-bps", type=float, default=1.5)
     parser.add_argument("--crypto-spread-bps", type=float, default=11.0)
@@ -904,6 +1182,7 @@ def main() -> None:
     parser.add_argument("--max-per-session", type=int, default=2)
     parser.add_argument("--signals-file", type=str, default="signals_log.csv")
     parser.add_argument("--queue-file", type=str, default="pending_approval.json")
+    parser.add_argument("--charts-dir", type=str, default="charts")
     args = parser.parse_args()
 
     active_sessions_only = parse_bool(args.active_sessions_only, default=True)
@@ -921,7 +1200,7 @@ def main() -> None:
         f"| active_sessions_only={active_sessions_only} | lookback_bars={lookback_bars}"
     )
     log(
-        f"Mode: Trend Pullback & Rejection + BOS/CHOCH/FVG/Sweep/OB/VP "
+        f"Mode: Trend Pullback & Rejection + Marked Chart Alerts (BOS/CHOCH/OB/FVG/POC/Sweep) "
         f"| top {max_per_session} per active session"
     )
 
@@ -940,6 +1219,8 @@ def main() -> None:
             context_dfs[ctx_key] = ctx_df
 
     evaluated: list[dict[str, Any]] = []
+    symbol_dfs: dict[str, pd.DataFrame] = {}
+
     if active_sessions_only and not session_active:
         log(
             f"[SESSION] Outside active session windows ({current_session}); skipping new alerts."
@@ -954,6 +1235,7 @@ def main() -> None:
                 if df.empty:
                     log(f"[DATA_WARN] {sym:8s} ({ticker}): empty or <220 1H bars")
                     continue
+                symbol_dfs[sym] = df
                 last_bar_dt = to_utc_datetime(df.index[-1])
                 bar_age_h = (now_utc - last_bar_dt).total_seconds() / 3600.0
                 if bar_age_h > args.max_bar_age_hours:
@@ -997,6 +1279,11 @@ def main() -> None:
                 and cand["conviction_score"] >= args.min_conviction
                 and cand["est_net_r"] >= args.min_net_r
             ):
+                sym_df = symbol_dfs.get(cand["symbol"])
+                if sym_df is not None:
+                    cand["chart_path"] = render_signal_chart(
+                        sym_df, cand, out_dir=args.charts_dir
+                    )
                 selected.append(cand)
                 if len(selected) >= max_per_session:
                     break
@@ -1030,7 +1317,7 @@ def main() -> None:
             f"SIGNAL | id={c['signal_id']} | {c['symbol']:8s} | {c['direction']:5s} "
             f"| win%={c['win_prob_pct']:4.1f}% | entry={c['entry']} | SL={c['stop_loss']} "
             f"| TP={c['take_profit']} | net_R={c['est_net_r']:+.3f}R | score={c['conviction_score']:4.1f} "
-            f"| bar={c['bar_timestamp']} | {c['session']} | {c['setup']}"
+            f"| chart={c.get('chart_path', 'NONE')} | bar={c['bar_timestamp']} | {c['session']} | {c['setup']}"
         )
 
 
