@@ -1,8 +1,10 @@
 {
-  "updated_at": "2026-12-16T09:33:43.526389+00:00",
-  "policy": "MANUAL_APPROVAL_REQUIRED",
+  "updated_at": "2026-12-16T09:49:10.230435+00:00",
+  "policy": "MANUAL_APPROVAL_REQUIRED_TOP_PER_ACTIVE_SESSION",
   "current_utc_session": "LONDON",
-  "fx_session_active": true,
-  "daily_signal_count_utc": 5,
+  "active_session_window": true,
+  "max_per_session": 2,
+  "session_signal_count_utc": 5,
+  "daily_limit_enabled": false,
   "candidates": []
 }
