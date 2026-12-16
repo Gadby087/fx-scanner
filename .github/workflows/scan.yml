@@ -22,29 +22,29 @@ on:
         type: string
         default: "1.5"
       min_conviction:
-        description: "Primary conviction threshold (0-100)"
+        description: "Minimum conviction threshold (0-100)"
         type: string
-        default: "60.0"
+        default: "55.0"
       min_net_r:
-        description: "Primary minimum net R after costs"
+        description: "Minimum net R after costs"
         type: string
-        default: "1.10"
+        default: "1.00"
+      min_win_prob:
+        description: "Minimum estimated win probability (%)"
+        type: string
+        default: "52.0"
       lookback_bars:
         description: "Number of recent 1H bars to evaluate per symbol"
         type: string
         default: "3"
       active_sessions_only:
-        description: "Restrict FX setups to active London/NY/Overlap sessions (true/false)"
+        description: "Only alert during active London/NY/Overlap session windows (true/false)"
         type: string
         default: "true"
-      daily_min:
-        description: "Target minimum signals per UTC day"
+      max_per_session:
+        description: "Top N highest-probability signals to alert per active session window"
         type: string
         default: "2"
-      daily_max:
-        description: "Maximum signals per UTC day"
-        type: string
-        default: "5"
 
 permissions:
   contents: write
@@ -76,12 +76,12 @@ jobs:
           CRYPTO_BPS: ${{ inputs.crypto_spread_bps || '11' }}
           SLIPPAGE_BPS: ${{ inputs.slippage_bps || '0.5' }}
           CARRY_PCT: ${{ inputs.carry_drag_pct || '1.5' }}
-          MIN_CONVICTION: ${{ inputs.min_conviction || '60.0' }}
-          MIN_NET_R: ${{ inputs.min_net_r || '1.10' }}
+          MIN_CONVICTION: ${{ inputs.min_conviction || '55.0' }}
+          MIN_NET_R: ${{ inputs.min_net_r || '1.00' }}
+          MIN_WIN_PROB: ${{ inputs.min_win_prob || '52.0' }}
           LOOKBACK_BARS: ${{ inputs.lookback_bars || '3' }}
           ACTIVE_SESSIONS_ONLY: ${{ inputs.active_sessions_only || 'true' }}
-          DAILY_MIN: ${{ inputs.daily_min || '2' }}
-          DAILY_MAX: ${{ inputs.daily_max || '5' }}
+          MAX_PER_SESSION: ${{ inputs.max_per_session || '2' }}
         run: |
           set -o pipefail
           python forex_scanner.py \
@@ -91,10 +91,10 @@ jobs:
             --carry-drag-pct "$CARRY_PCT" \
             --min-conviction "$MIN_CONVICTION" \
             --min-net-r "$MIN_NET_R" \
+            --min-win-prob "$MIN_WIN_PROB" \
             --lookback-bars "$LOOKBACK_BARS" \
             --active-sessions-only "$ACTIVE_SESSIONS_ONLY" \
-            --daily-min "$DAILY_MIN" \
-            --daily-max "$DAILY_MAX" 2>&1 | tee scan_output.txt
+            --max-per-session "$MAX_PER_SESSION" 2>&1 | tee scan_output.txt
 
       - name: Persist approval queue and signal log to main
         if: always()
@@ -103,7 +103,7 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -f pending_approval.json signals_log.csv 2>/dev/null || true
           if ! git diff --cached --quiet; then
-            git commit -m "chore(scanner): update approval queue and signals log [skip ci]"
+            git commit -m "chore(scanner): update top session setups and signals log [skip ci]"
             git pull --rebase origin main || true
             git push origin HEAD:main
           else
@@ -138,3 +138,4 @@ jobs:
             fi
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+          
