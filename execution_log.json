@@ -1,0 +1,15 @@
+[
+  {
+    "timestamp": "2026-12-16T09:33:43.520209+00:00",
+    "signal_id": "c753d5c340",
+    "symbol": "GBP/USD",
+    "direction": "SHORT",
+    "entry": 1.277302,
+    "stop_loss": 1.279007,
+    "take_profit": 1.273892,
+    "est_net_r": 1.835,
+    "risk_pct": 1.0,
+    "dry_run": true,
+    "status": "EXECUTED_DRY_RUN"
+  }
+]
