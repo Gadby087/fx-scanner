@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sys
 from typing import Any
 
 import numpy as np
@@ -31,6 +32,10 @@ CONTEXT_TICKERS = {
     "gold": "GC=F",
     "btc": "BTC-USD",
 }
+
+
+def log(msg: str) -> None:
+    print(msg, flush=True)
 
 
 def parse_bool(value: Any, default: bool = True) -> bool:
@@ -87,7 +92,9 @@ def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
     vol_col = out["Volume"] if "Volume" in out.columns else pd.Series(0.0, index=out.index)
     vol_num = pd.to_numeric(vol_col, errors="coerce").fillna(0.0)
     vol_med = vol_num.rolling(48, min_periods=12).median()
-    out["participation_ratio"] = np.where(vol_med > 0, vol_num / vol_med.replace(0, np.nan), out["vol_ratio"])
+    out["participation_ratio"] = np.where(
+        vol_med > 0, vol_num / vol_med.replace(0, np.nan), out["vol_ratio"]
+    )
 
     out["swing_high_16"] = out["High"].shift(1).rolling(16, min_periods=8).max()
     out["swing_low_16"] = out["Low"].shift(1).rolling(16, min_periods=8).min()
@@ -102,14 +109,19 @@ def to_utc_datetime(ts_val: Any) -> datetime:
 
 
 def fetch_1h(ticker: str, period: str = "60d") -> pd.DataFrame:
-    raw = yf.download(
-        ticker,
-        period=period,
-        interval="1h",
-        progress=False,
-        auto_adjust=False,
-        threads=False,
-    )
+    try:
+        raw = yf.download(
+            ticker,
+            period=period,
+            interval="1h",
+            progress=False,
+            auto_adjust=False,
+            threads=False,
+        )
+    except Exception as exc:
+        log(f"[DATA_ERR] ticker={ticker}: {exc}")
+        return pd.DataFrame()
+
     if raw is None or raw.empty:
         return pd.DataFrame()
     if isinstance(raw.columns, pd.MultiIndex):
@@ -131,22 +143,30 @@ def classify_session(ts_utc: datetime) -> tuple[str, float, bool]:
     return "ASIAN_OFFPEAK", 0.50, False
 
 
-def get_macro_alignment(context_dfs: dict[str, pd.DataFrame], symbol: str, direction: str) -> float:
+def get_macro_alignment(
+    context_dfs: dict[str, pd.DataFrame], symbol: str, direction: str
+) -> float:
     score = 0.55
     dxy_df = context_dfs.get("dxy")
     if dxy_df is not None and len(dxy_df) >= 12:
         dxy_ret = float(dxy_df["Close"].iloc[-1] / dxy_df["Close"].iloc[-5] - 1.0)
         if symbol.endswith("/USD"):
-            aligned = (direction == "LONG" and dxy_ret <= 0) or (direction == "SHORT" and dxy_ret >= 0)
+            aligned = (direction == "LONG" and dxy_ret <= 0) or (
+                direction == "SHORT" and dxy_ret >= 0
+            )
             score += 0.20 if aligned else -0.10
         elif symbol.startswith("USD/"):
-            aligned = (direction == "LONG" and dxy_ret >= 0) or (direction == "SHORT" and dxy_ret <= 0)
+            aligned = (direction == "LONG" and dxy_ret >= 0) or (
+                direction == "SHORT" and dxy_ret <= 0
+            )
             score += 0.20 if aligned else -0.10
 
     btc_df = context_dfs.get("btc")
     if btc_df is not None and len(btc_df) >= 12 and symbol in CRYPTO_SYMBOLS:
         btc_ret = float(btc_df["Close"].iloc[-1] / btc_df["Close"].iloc[-5] - 1.0)
-        aligned = (direction == "LONG" and btc_ret >= 0) or (direction == "SHORT" and btc_ret <= 0)
+        aligned = (direction == "LONG" and btc_ret >= 0) or (
+            direction == "SHORT" and btc_ret <= 0
+        )
         score += 0.20 if aligned else -0.10
 
     return float(np.clip(score, 0.0, 1.0))
@@ -180,8 +200,12 @@ def evaluate_bar(
     mom4 = float(row["mom_4"]) if pd.notna(row["mom_4"]) else 0.0
     atr = float(row["atr"])
     vol_ratio = float(row["vol_ratio"]) if pd.notna(row["vol_ratio"]) else 0.0
-    part_ratio = float(row["participation_ratio"]) if pd.notna(row["participation_ratio"]) else 1.0
-    swing_high = float(row["swing_high_16"]) if pd.notna(row["swing_high_16"]) else high_px
+    part_ratio = (
+        float(row["participation_ratio"]) if pd.notna(row["participation_ratio"]) else 1.0
+    )
+    swing_high = (
+        float(row["swing_high_16"]) if pd.notna(row["swing_high_16"]) else high_px
+    )
     swing_low = float(row["swing_low_16"]) if pd.notna(row["swing_low_16"]) else low_px
 
     if np.isnan(atr) or atr <= 0 or np.isnan(ema200) or vol_ratio < min_vol_ratio:
@@ -196,9 +220,13 @@ def evaluate_bar(
     bull_trend = entry > ema200 and ema50 >= ema200 * 0.998 and mom4 > -0.001
     bear_trend = entry < ema200 and ema50 <= ema200 * 1.002 and mom4 < 0.001
 
-    bull_pullback = abs(low_px - ema50) <= atr * 0.85 and entry >= open_px and entry >= ema20 * 0.999
+    bull_pullback = (
+        abs(low_px - ema50) <= atr * 0.85 and entry >= open_px and entry >= ema20 * 0.999
+    )
     bull_breakout = entry > swing_high and entry >= open_px
-    bear_pullback = abs(high_px - ema50) <= atr * 0.85 and entry <= open_px and entry <= ema20 * 1.001
+    bear_pullback = (
+        abs(high_px - ema50) <= atr * 0.85 and entry <= open_px and entry <= ema20 * 1.001
+    )
     bear_breakdown = entry < swing_low and entry <= open_px
 
     direction = None
@@ -229,10 +257,20 @@ def evaluate_bar(
     )
 
     trend_mom_score = float(
-        np.clip((abs(entry - ema200) / max(atr * 2.5, 1e-12)) * 0.65 + min(abs(mom4) * 90.0, 0.35), 0.0, 1.0)
+        np.clip(
+            (abs(entry - ema200) / max(atr * 2.5, 1e-12)) * 0.65
+            + min(abs(mom4) * 90.0, 0.35),
+            0.0,
+            1.0,
+        )
     )
     vol_part_score = float(
-        np.clip(((vol_ratio - 0.75) / 1.15) * 0.65 + (np.clip(part_ratio, 0.5, 2.0) / 2.0) * 0.35, 0.0, 1.0)
+        np.clip(
+            ((vol_ratio - 0.75) / 1.15) * 0.65
+            + (np.clip(part_ratio, 0.5, 2.0) / 2.0) * 0.35,
+            0.0,
+            1.0,
+        )
     )
     structure_score = 0.90 if "BREAK" in setup_type else 0.82
     macro_score = get_macro_alignment(context_dfs, symbol, direction)
@@ -246,12 +284,16 @@ def evaluate_bar(
     ) * 100.0
     conviction_score = round(float(np.clip(raw_conviction, 0.0, 99.9)), 1)
 
-    raw_win_prob = 44.0 + (conviction_score - 50.0) * 0.42 + max(est_net_r - 1.0, 0.0) * 4.5
+    raw_win_prob = (
+        44.0 + (conviction_score - 50.0) * 0.42 + max(est_net_r - 1.0, 0.0) * 4.5
+    )
     win_prob_pct = round(float(np.clip(raw_win_prob, 45.0, 88.0)), 1)
 
     bar_ts = dt_utc.strftime("%Y-%m-%d %H:%M UTC")
     bar_age_hours = round(max((now_utc - dt_utc).total_seconds() / 3600.0, 0.0), 1)
-    signal_id = hashlib.sha256(f"{symbol}|{dt_utc.isoformat()}|{direction}".encode("utf-8")).hexdigest()[:10]
+    signal_id = hashlib.sha256(
+        f"{symbol}|{dt_utc.isoformat()}|{direction}".encode("utf-8")
+    ).hexdigest()[:10]
 
     return {
         "signal_id": signal_id,
@@ -307,7 +349,11 @@ def evaluate_lookback(
         )
         if cand is None:
             continue
-        if best_cand is None or (cand["win_prob_pct"], cand["conviction_score"], cand["est_net_r"]) > (
+        if best_cand is None or (
+            cand["win_prob_pct"],
+            cand["conviction_score"],
+            cand["est_net_r"],
+        ) > (
             best_cand["win_prob_pct"],
             best_cand["conviction_score"],
             best_cand["est_net_r"],
@@ -321,7 +367,11 @@ def load_prior_alerts(signals_file: str) -> dict[str, dict[str, float]]:
     path = Path(signals_file)
     if not path.exists():
         return {}
-    df = pd.read_csv(path)
+    try:
+        df = pd.read_csv(path)
+    except Exception as exc:
+        log(f"[WARN] Could not read {signals_file}: {exc}")
+        return {}
     if df.empty or "signal_id" not in df.columns:
         return {}
 
@@ -330,13 +380,23 @@ def load_prior_alerts(signals_file: str) -> dict[str, dict[str, float]]:
         sid = str(row.get("signal_id", "")).strip()
         if not sid:
             continue
-        win_p = float(row["win_prob_pct"]) if "win_prob_pct" in df.columns and pd.notna(row["win_prob_pct"]) else 0.0
-        conv = float(row["conviction_score"]) if "conviction_score" in df.columns and pd.notna(row["conviction_score"]) else 0.0
+        win_p = (
+            float(row["win_prob_pct"])
+            if "win_prob_pct" in df.columns and pd.notna(row["win_prob_pct"])
+            else 0.0
+        )
+        conv = (
+            float(row["conviction_score"])
+            if "conviction_score" in df.columns and pd.notna(row["conviction_score"])
+            else 0.0
+        )
         prior[sid] = {"win_prob_pct": win_p, "conviction_score": conv}
     return prior
 
 
-def should_alert_candidate(cand: dict[str, Any], prior_alerts: dict[str, dict[str, float]]) -> bool:
+def should_alert_candidate(
+    cand: dict[str, Any], prior_alerts: dict[str, dict[str, float]]
+) -> bool:
     sid = str(cand["signal_id"])
     if sid not in prior_alerts:
         return True
@@ -352,11 +412,14 @@ def append_signals_csv(path_str: str, candidates: list[dict[str, Any]]) -> None:
     path = Path(path_str)
     df_new = pd.DataFrame(candidates)
     if path.exists():
-        df_old = pd.read_csv(path)
-        merged = pd.concat([df_old, df_new], ignore_index=True)
-        merged.to_csv(path, index=False)
-    else:
-        df_new.to_csv(path, index=False)
+        try:
+            df_old = pd.read_csv(path)
+            merged = pd.concat([df_old, df_new], ignore_index=True)
+            merged.to_csv(path, index=False)
+            return
+        except Exception as exc:
+            log(f"[WARN] Rewriting {path_str} due to read/merge issue: {exc}")
+    df_new.to_csv(path, index=False)
 
 
 def write_approval_queue(
@@ -382,7 +445,11 @@ def write_approval_queue(
 def send_ntfy_alert(candidates: list[dict[str, Any]], session_name: str) -> None:
     topic = (os.getenv("NTFY_TOPIC") or "").strip()
     server = (os.getenv("NTFY_SERVER") or "https://ntfy.sh").strip().rstrip("/")
-    if not topic or not candidates:
+    if not candidates:
+        log("[NTFY] No new qualifying setups to alert.")
+        return
+    if not topic:
+        log("[NTFY] NTFY_TOPIC not set; skipping push alert.")
         return
 
     lines = [
@@ -398,11 +465,13 @@ def send_ntfy_alert(candidates: list[dict[str, Any]], session_name: str) -> None
         "Tags": "chart_with_upwards_trend,fire",
     }
     try:
-        resp = requests.post(f"{server}/{topic}", data=body.encode("utf-8"), headers=headers, timeout=15)
+        resp = requests.post(
+            f"{server}/{topic}", data=body.encode("utf-8"), headers=headers, timeout=15
+        )
         resp.raise_for_status()
-        print(f"Sent ntfy alert to '{server}/{topic}' for {len(candidates)} signal(s).")
+        log(f"[NTFY] Sent alert to '{server}/{topic}' for {len(candidates)} signal(s).")
     except requests.RequestException as exc:
-        print(f"Warning: ntfy alert failed: {exc}")
+        log(f"[NTFY_WARN] Failed to send alert: {exc}")
 
 
 def main() -> None:
@@ -433,27 +502,34 @@ def main() -> None:
     current_session, _, session_active = classify_session(now_utc)
     prior_alerts = load_prior_alerts(args.signals_file)
 
-    print(f"Forex Scanner AI started at {now_utc.isoformat()} | UTC Date: {today_str}")
-    print(
+    log(f"Forex Scanner AI started at {now_utc.isoformat()} | UTC Date: {today_str}")
+    log(
         f"Session: {current_session} (active={session_active}) "
         f"| active_sessions_only={active_sessions_only} | lookback_bars={lookback_bars}"
     )
-    print(f"Selection mode: top {max_per_session} fresh setups per active session (no daily cap)")
+    log(
+        f"Selection mode: top {max_per_session} fresh setups per active session (no daily cap)"
+    )
 
     context_dfs: dict[str, pd.DataFrame] = {}
     for ctx_key, ctx_ticker in CONTEXT_TICKERS.items():
         ctx_df = fetch_1h(ctx_ticker, period="60d")
         if ctx_df.empty:
-            print(f"[DATA_WARN] context={ctx_key} ({ctx_ticker}) returned empty/short 1H series")
+            log(f"[DATA_WARN] context={ctx_key} ({ctx_ticker}) returned empty/short 1H series")
         else:
             last_ctx_dt = to_utc_datetime(ctx_df.index[-1])
             age_h = (now_utc - last_ctx_dt).total_seconds() / 3600.0
-            print(f"[DATA_OK] context={ctx_key:4s} last_bar={last_ctx_dt.strftime('%Y-%m-%d %H:%M UTC')} (age={age_h:.1f}h)")
+            log(
+                f"[DATA_OK] context={ctx_key:4s} last_bar={last_ctx_dt.strftime('%Y-%m-%d %H:%M UTC')} "
+                f"(age={age_h:.1f}h)"
+            )
             context_dfs[ctx_key] = ctx_df
 
     evaluated: list[dict[str, Any]] = []
     if active_sessions_only and not session_active:
-        print(f"[SESSION] Outside active session windows ({current_session}); skipping new alerts.")
+        log(
+            f"[SESSION] Outside active session windows ({current_session}); skipping new alerts."
+        )
     else:
         for group, mapping, bps in [
             ("FX", FX_SYMBOLS, args.fx_spread_bps),
@@ -462,12 +538,12 @@ def main() -> None:
             for sym, ticker in mapping.items():
                 df = fetch_1h(ticker, period="60d")
                 if df.empty:
-                    print(f"[DATA_WARN] {sym:8s} ({ticker}): empty or <220 1H bars")
+                    log(f"[DATA_WARN] {sym:8s} ({ticker}): empty or <220 1H bars")
                     continue
                 last_bar_dt = to_utc_datetime(df.index[-1])
                 bar_age_h = (now_utc - last_bar_dt).total_seconds() / 3600.0
                 if bar_age_h > args.max_bar_age_hours:
-                    print(
+                    log(
                         f"[DATA_STALE] {sym:8s}: latest bar {last_bar_dt.strftime('%Y-%m-%d %H:%M UTC')} "
                         f"is {bar_age_h:.1f}h old (> {args.max_bar_age_hours}h limit)"
                     )
@@ -485,7 +561,7 @@ def main() -> None:
                     now_utc=now_utc,
                 )
                 if cand is None:
-                    print(
+                    log(
                         f"[SCAN] {sym:8s}: no qualifying setup in last {lookback_bars} bar(s) "
                         f"(last_bar={last_bar_dt.strftime('%H:%M UTC')}, age={bar_age_h:.1f}h)"
                     )
@@ -499,33 +575,4 @@ def main() -> None:
 
     selected: list[dict[str, Any]] = []
     if not active_sessions_only or session_active:
-        for cand in evaluated:
-            if not should_alert_candidate(cand, prior_alerts):
-                continue
-            if (
-                cand["win_prob_pct"] >= args.min_win_prob
-                and cand["conviction_score"] >= args.min_conviction
-                and cand["est_net_r"] >= args.min_net_r
-            ):
-                selected.append(cand)
-                if len(selected) >= max_per_session:
-                    break
-
-    for c in evaluated:
-        is_sel = any(s["signal_id"] == c["signal_id"] for s in selected)
-        print(
-            f"[SCAN] {c['symbol']:8s} | {c['direction']:5s} | {c['session']:14s} "
-            f"| {c['setup']:18s} | win%={c['win_prob_pct']:4.1f}% | score={c['conviction_score']:4.1f} "
-            f"| net_R={c['est_net_r']:+.3f}R | age={c['bar_age_hours']:4.1f}h | id={c['signal_id']} | selected={is_sel}"
-        )
-
-    append_signals_csv(args.signals_file, selected)
-    write_approval_queue(
-        path_str=args.queue_file,
-        candidates=selected,
-        current_session=current_session,
-        session_active=session_active,
-        max_per_session=max_per_session,
-    )
-    send_ntfy_alert(selected, current_session)
-
+        for cand in ev
