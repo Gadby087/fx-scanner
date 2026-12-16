@@ -2,48 +2,36 @@ name: scan
 
 on:
   schedule:
-    - cron: "0 */2 * * *"
+    - cron: "5 * * * *"
   workflow_dispatch:
     inputs:
-      fx_spread_bps:
-        description: "Assumed forex trading cost in basis points"
-        type: string
-        default: "1.5"
-      crypto_spread_bps:
-        description: "Assumed crypto trading cost in basis points"
-        type: string
-        default: "11"
-      slippage_bps:
-        description: "Assumed execution slippage in basis points"
-        type: string
-        default: "0.5"
-      carry_drag_pct:
-        description: "Annualized carry drag percentage"
-        type: string
-        default: "1.5"
       min_conviction:
-        description: "Minimum conviction threshold (0-100)"
-        type: string
+        description: "Minimum conviction score"
+        required: false
         default: "55.0"
       min_net_r:
-        description: "Minimum net R after costs"
-        type: string
+        description: "Minimum estimated net R"
+        required: false
         default: "1.00"
       min_win_prob:
         description: "Minimum estimated win probability (%)"
-        type: string
+        required: false
         default: "52.0"
+      max_bar_age_hours:
+        description: "Maximum bar age warning threshold (hours)"
+        required: false
+        default: "6.0"
       lookback_bars:
-        description: "Number of recent 1H bars to evaluate per symbol"
-        type: string
+        description: "Number of recent 1H bars to scan per symbol"
+        required: false
         default: "3"
       active_sessions_only:
-        description: "Only alert during active London/NY/Overlap session windows (true/false)"
-        type: string
+        description: "Only queue alerts during active London/NY/Overlap windows (true/false)"
+        required: false
         default: "true"
       max_per_session:
-        description: "Top N highest-probability signals to alert per active session window"
-        type: string
+        description: "Maximum top setups queued per active session"
+        required: false
         default: "2"
 
 permissions:
@@ -52,67 +40,49 @@ permissions:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
-      - name: Set up Python 3.12
+      - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: "pip"
 
       - name: Install dependencies
-        run: pip install --upgrade pip && pip install -r requirements.txt
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
 
       - name: Run Forex Scanner AI
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           NTFY_SERVER: ${{ secrets.NTFY_SERVER }}
-          FX_BPS: ${{ inputs.fx_spread_bps || '1.5' }}
-          CRYPTO_BPS: ${{ inputs.crypto_spread_bps || '11' }}
-          SLIPPAGE_BPS: ${{ inputs.slippage_bps || '0.5' }}
-          CARRY_PCT: ${{ inputs.carry_drag_pct || '1.5' }}
-          MIN_CONVICTION: ${{ inputs.min_conviction || '55.0' }}
-          MIN_NET_R: ${{ inputs.min_net_r || '1.00' }}
-          MIN_WIN_PROB: ${{ inputs.min_win_prob || '52.0' }}
-          LOOKBACK_BARS: ${{ inputs.lookback_bars || '3' }}
-          ACTIVE_SESSIONS_ONLY: ${{ inputs.active_sessions_only || 'true' }}
-          MAX_PER_SESSION: ${{ inputs.max_per_session || '2' }}
         run: |
-          python -u forex_scanner.py \
-            --fx-spread-bps "$FX_BPS" \
-            --crypto-spread-bps "$CRYPTO_BPS" \
-            --slippage-bps "$SLIPPAGE_BPS" \
-            --carry-drag-pct "$CARRY_PCT" \
-            --min-conviction "$MIN_CONVICTION" \
-            --min-net-r "$MIN_NET_R" \
-            --min-win-prob "$MIN_WIN_PROB" \
-            --lookback-bars "$LOOKBACK_BARS" \
-            --active-sessions-only "$ACTIVE_SESSIONS_ONLY" \
-            --max-per-session "$MAX_PER_SESSION" > scan_output.txt 2>&1
-          EXIT_CODE=$?
-          cat scan_output.txt
-          exit $EXIT_CODE
+          python forex_scanner.py \
+            --min-conviction "${{ inputs.min_conviction || '55.0' }}" \
+            --min-net-r "${{ inputs.min_net_r || '1.00' }}" \
+            --min-win-prob "${{ inputs.min_win_prob || '52.0' }}" \
+            --max-bar-age-hours "${{ inputs.max_bar_age_hours || '6.0' }}" \
+            --lookback-bars "${{ inputs.lookback_bars || '3' }}" \
+            --active-sessions-only "${{ inputs.active_sessions_only || 'true' }}" \
+            --max-per-session "${{ inputs.max_per_session || '2' }}" \
+            --signals-file "signals_log.csv" \
+            --queue-file "pending_approval.json" \
+            --charts-dir "charts" | tee scan_output.txt
 
-      - name: Persist approval queue and signal log to main
+      - name: Publish job summary
         if: always()
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -f pending_approval.json signals_log.csv 2>/dev/null || true
-          if ! git diff --cached --quiet; then
-            git commit -m "chore(scanner): update top session setups and signals log [skip ci]"
-            git pull --rebase origin main || true
-            git push origin HEAD:main
-          else
-            echo "No queue or signal log changes to commit."
-          fi
+          {
+            echo "## Forex Scanner AI results"
+            echo ""
+            echo '```text'
+            awk '/==== RESULTS ====/{flag=1} flag' scan_output.txt || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload scan log and approval queue
+      - name: Upload scan report artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -121,23 +91,18 @@ jobs:
             scan_output.txt
             pending_approval.json
             signals_log.csv
+            charts/*.png
           if-no-files-found: ignore
 
-      - name: Write results to run summary
-        if: always()
+      - name: Commit updated scanner state
+        if: success()
         run: |
-          {
-            echo "## Forex Scanner AI results"
-            echo '```'
-            if [ -f scan_output.txt ] && [ -s scan_output.txt ]; then
-              if grep -q "==== RESULTS ====" scan_output.txt; then
-                sed -n '/==== RESULTS ====/,$p' scan_output.txt
-              else
-                tail -n 50 scan_output.txt
-              fi
-            else
-              echo "scan_output.txt was missing or empty."
-            fi
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-          
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add pending_approval.json signals_log.csv
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(scanner): update top session setups and signals log [skip ci]"
+            git push
+          else
+            echo "No state changes to commit."
+          fi
