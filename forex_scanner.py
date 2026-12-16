@@ -575,4 +575,53 @@ def main() -> None:
 
     selected: list[dict[str, Any]] = []
     if not active_sessions_only or session_active:
-        for cand in ev
+        for cand in evaluated:
+            if not should_alert_candidate(cand, prior_alerts):
+                continue
+            if (
+                cand["win_prob_pct"] >= args.min_win_prob
+                and cand["conviction_score"] >= args.min_conviction
+                and cand["est_net_r"] >= args.min_net_r
+            ):
+                selected.append(cand)
+                if len(selected) >= max_per_session:
+                    break
+
+    for c in evaluated:
+        is_sel = any(s["signal_id"] == c["signal_id"] for s in selected)
+        log(
+            f"[SCAN] {c['symbol']:8s} | {c['direction']:5s} | {c['session']:14s} "
+            f"| {c['setup']:18s} | win%={c['win_prob_pct']:4.1f}% | score={c['conviction_score']:4.1f} "
+            f"| net_R={c['est_net_r']:+.3f}R | age={c['bar_age_hours']:4.1f}h | id={c['signal_id']} | selected={is_sel}"
+        )
+
+    append_signals_csv(args.signals_file, selected)
+    write_approval_queue(
+        path_str=args.queue_file,
+        candidates=selected,
+        current_session=current_session,
+        session_active=session_active,
+        max_per_session=max_per_session,
+    )
+    send_ntfy_alert(selected, current_session)
+
+    log("\n==== RESULTS ====")
+    log(
+        f"SESSION_SIGNALS | queued_now={len(selected):2d} | max_per_session={max_per_session} "
+        f"| session={current_session} | daily_cap=NONE | approval=MANUAL"
+    )
+    for c in selected:
+        log(
+            f"SIGNAL | id={c['signal_id']} | {c['symbol']:8s} | {c['direction']:5s} "
+            f"| win%={c['win_prob_pct']:4.1f}% | entry={c['entry']} | SL={c['stop_loss']} "
+            f"| TP={c['take_profit']} | net_R={c['est_net_r']:+.3f}R | score={c['conviction_score']:4.1f} "
+            f"| bar={c['bar_timestamp']} | {c['session']} | {c['setup']}"
+        )
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        log(f"[FATAL] {type(exc).__name__}: {exc}")
+        sys.exit(1)
