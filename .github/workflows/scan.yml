@@ -83,12 +83,6 @@ jobs:
           ACTIVE_SESSIONS_ONLY: ${{ inputs.active_sessions_only || 'true' }}
           MAX_PER_SESSION: ${{ inputs.max_per_session || '2' }}
         run: |
-          ls -la
-          echo "--- TOP OF forex_scanner.py ---"
-          head -n 35 forex_scanner.py
-          echo "--- BOTTOM OF forex_scanner.py ---"
-          tail -n 30 forex_scanner.py
-          echo "--- RUNNING SCANNER ---"
           python -u forex_scanner.py \
             --fx-spread-bps "$FX_BPS" \
             --crypto-spread-bps "$CRYPTO_BPS" \
@@ -99,8 +93,10 @@ jobs:
             --min-win-prob "$MIN_WIN_PROB" \
             --lookback-bars "$LOOKBACK_BARS" \
             --active-sessions-only "$ACTIVE_SESSIONS_ONLY" \
-            --max-per-session "$MAX_PER_SESSION" > scan_output.txt 2>&1 || true
+            --max-per-session "$MAX_PER_SESSION" > scan_output.txt 2>&1
+          EXIT_CODE=$?
           cat scan_output.txt
+          exit $EXIT_CODE
 
       - name: Persist approval queue and signal log to main
         if: always()
