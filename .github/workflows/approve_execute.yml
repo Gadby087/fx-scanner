@@ -4,9 +4,10 @@ on:
   workflow_dispatch:
     inputs:
       signal_id:
-        description: "Signal ID from scan summary or ntfy alert (e.g., 4e348573b2)"
+        description: "Leave as LATEST for top pending signal, or enter a specific signal_id"
         type: string
-        required: true
+        required: false
+        default: "LATEST"
       confirm_execute:
         description: "Type APPROVE to execute or REJECT to decline"
         type: string
@@ -47,7 +48,7 @@ jobs:
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           NTFY_SERVER: ${{ secrets.NTFY_SERVER }}
-          SIGNAL_ID: ${{ inputs.signal_id }}
+          SIGNAL_ID: ${{ inputs.signal_id || 'LATEST' }}
           CONFIRM_EXECUTE: ${{ inputs.confirm_execute }}
           DRY_RUN: ${{ inputs.dry_run || 'true' }}
           RISK_PCT: ${{ inputs.risk_pct || '1.0' }}
@@ -59,12 +60,12 @@ jobs:
             --dry-run "$DRY_RUN" \
             --risk-pct "$RISK_PCT" 2>&1 | tee execute_output.txt
 
-      - name: Persist execution status back to main
+      - name: Persist approval and execution status to main
         if: always()
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -f execution_log.json signals_log.csv 2>/dev/null || true
+          git add -f pending_approval.json execution_log.json signals_log.csv 2>/dev/null || true
           if ! git diff --cached --quiet; then
             git commit -m "chore(executor): record signal approval decision [skip ci]"
             git pull --rebase origin main || true
@@ -80,6 +81,7 @@ jobs:
           name: approve-execute-${{ github.run_id }}
           path: |
             execute_output.txt
+            pending_approval.json
             execution_log.json
             signals_log.csv
           if-no-files-found: ignore
@@ -101,3 +103,4 @@ jobs:
             fi
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+          
