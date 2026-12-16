@@ -1,5 +1,5 @@
 {
-  "updated_at": "2026-12-16T15:00:17.261462+00:00",
+  "updated_at": "2026-12-16T16:31:50.823304+00:00",
   "policy": "MANUAL_APPROVAL_REQUIRED_TOP_PER_ACTIVE_SESSION",
   "priority_factors": [
     "BOS",
@@ -9,10 +9,61 @@
     "OB",
     "VOLUME_PROFILE"
   ],
-  "current_utc_session": "LDN_NY_OVERLAP",
+  "current_utc_session": "NEW_YORK",
   "active_session_window": true,
   "max_per_session": 2,
   "daily_limit_enabled": false,
   "session_run_lockout_enabled": false,
-  "candidates": []
+  "candidates": [
+    {
+      "signal_id": "edadeb02f4",
+      "created_at": "2026-12-16T16:31:48.519057+00:00",
+      "utc_date": "2026-12-16",
+      "bar_timestamp": "2026-12-16 15:00 UTC",
+      "bar_age_hours": 1.5,
+      "session": "LDN_NY_OVERLAP",
+      "active_session": true,
+      "setup": "BOS+FVG",
+      "confirmations": "BOS,FVG",
+      "smc_score": 0.46,
+      "vp_score": 0.91,
+      "poc": 1379.843305,
+      "group": "CRYPTO",
+      "symbol": "ETH/USD",
+      "direction": "SHORT",
+      "entry": 1313.040039,
+      "stop_loss": 1337.557926,
+      "take_profit": 1264.004266,
+      "est_net_r": 1.937,
+      "win_prob_pct": 55.3,
+      "conviction_score": 68.6,
+      "approval_required": true,
+      "status": "PENDING_APPROVAL"
+    },
+    {
+      "signal_id": "df6abba9f1",
+      "created_at": "2026-12-16T16:31:48.519057+00:00",
+      "utc_date": "2026-12-16",
+      "bar_timestamp": "2026-12-16 15:00 UTC",
+      "bar_age_hours": 1.5,
+      "session": "LDN_NY_OVERLAP",
+      "active_session": true,
+      "setup": "BOS+FVG",
+      "confirmations": "BOS,FVG",
+      "smc_score": 0.46,
+      "vp_score": 0.91,
+      "poc": 45256.976969,
+      "group": "CRYPTO",
+      "symbol": "BTC/USD",
+      "direction": "SHORT",
+      "entry": 42790.289062,
+      "stop_loss": 43531.384137,
+      "take_profit": 41308.098913,
+      "est_net_r": 1.932,
+      "win_prob_pct": 55.3,
+      "conviction_score": 68.6,
+      "approval_required": true,
+      "status": "PENDING_APPROVAL"
+    }
+  ]
 }
