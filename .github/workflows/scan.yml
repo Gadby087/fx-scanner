@@ -84,7 +84,12 @@ jobs:
           MAX_PER_SESSION: ${{ inputs.max_per_session || '2' }}
         run: |
           set -o pipefail
-          python forex_scanner.py \
+          ls -la
+          if [ ! -f forex_scanner.py ]; then
+            echo "ERROR: forex_scanner.py not found in $(pwd)" | tee scan_output.txt
+            exit 1
+          fi
+          python -u forex_scanner.py \
             --fx-spread-bps "$FX_BPS" \
             --crypto-spread-bps "$CRYPTO_BPS" \
             --slippage-bps "$SLIPPAGE_BPS" \
@@ -127,14 +132,14 @@ jobs:
           {
             echo "## Forex Scanner AI results"
             echo '```'
-            if [ -f scan_output.txt ]; then
+            if [ -f scan_output.txt ] && [ -s scan_output.txt ]; then
               if grep -q "==== RESULTS ====" scan_output.txt; then
                 sed -n '/==== RESULTS ====/,$p' scan_output.txt
               else
-                tail -n 40 scan_output.txt
+                tail -n 50 scan_output.txt
               fi
             else
-              echo "No scan_output.txt generated."
+              echo "scan_output.txt was missing or empty."
             fi
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
