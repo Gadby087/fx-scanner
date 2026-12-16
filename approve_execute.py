@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Approval-gated trade execution handler with automatic latest/top signal selection."""
+"""Approval-gated trade execution handler with dry-run default and live broker hook."""
 
 import argparse
 from datetime import datetime, timezone
@@ -95,7 +95,7 @@ def update_signals_log(
     signal_id: str,
     new_status: str,
     decision: str,
-    dry_run: bool,
+    execution_mode: str,
 ) -> None:
     path = Path(signals_file)
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -119,7 +119,7 @@ def update_signals_log(
     df.loc[mask, "status"] = new_status
     df.loc[mask, "approval_decision"] = decision
     df.loc[mask, "approved_at"] = now_iso
-    df.loc[mask, "execution_mode"] = "DRY_RUN" if dry_run else "LIVE_HOOK"
+    df.loc[mask, "execution_mode"] = execution_mode
     df.to_csv(path, index=False)
 
 
@@ -137,6 +137,36 @@ def append_execution_log(exec_log_file: str, record: dict[str, Any]) -> None:
 
     existing.append(record)
     path.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+
+
+def execute_live_order(order_payload: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Hook for live broker/bridge execution when dry_run=false."""
+    webhook_url = (os.getenv("BROKER_WEBHOOK_URL") or "").strip()
+    api_key = (os.getenv("BROKER_API_KEY") or "").strip()
+
+    if not webhook_url:
+        return (
+            "LIVE_HOOK_UNCONFIGURED",
+            {
+                "ok": False,
+                "reason": "BROKER_WEBHOOK_URL secret is not set",
+            },
+        )
+
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    try:
+        resp = requests.post(webhook_url, json=order_payload, headers=headers, timeout=20)
+        resp.raise_for_status()
+        try:
+            broker_resp = resp.json()
+        except ValueError:
+            broker_resp = {"raw_text": resp.text[:500]}
+        return ("LIVE_ORDER_SENT", {"ok": True, "status_code": resp.status_code, "response": broker_resp})
+    except requests.RequestException as exc:
+        return ("LIVE_ORDER_FAILED", {"ok": False, "error": str(exc)})
 
 
 def send_ntfy_status(message: str, title: str = "Scanner AI Approval Gate") -> None:
@@ -197,7 +227,7 @@ def main() -> None:
     net_r = candidate.get("est_net_r")
 
     if confirm_val == "REJECT":
-        update_signals_log(args.signals_file, signal_id, "REJECTED", "REJECT", dry_run)
+        update_signals_log(args.signals_file, signal_id, "REJECTED", "REJECT", "NONE")
         update_queue_status(args.queue_file, signal_id, "REJECTED")
         rec = {
             "timestamp": now_iso,
@@ -220,11 +250,7 @@ def main() -> None:
         print(f"APPROVAL_RESULT | status=BLOCKED | signal_id={signal_id} | reason=MISSING_APPROVE")
         raise SystemExit(1)
 
-    exec_status = "EXECUTED_DRY_RUN" if dry_run else "APPROVED_FOR_BROKER"
-    update_signals_log(args.signals_file, signal_id, exec_status, "APPROVE", dry_run)
-    update_queue_status(args.queue_file, signal_id, exec_status)
-
-    order_payload = {
+    order_payload: dict[str, Any] = {
         "timestamp": now_iso,
         "signal_id": signal_id,
         "symbol": symbol,
@@ -235,20 +261,29 @@ def main() -> None:
         "est_net_r": net_r,
         "risk_pct": args.risk_pct,
         "dry_run": dry_run,
-        "status": exec_status,
     }
-    append_execution_log(args.exec_log_file, order_payload)
 
     if dry_run:
+        exec_status = "EXECUTED_DRY_RUN"
+        exec_mode = "DRY_RUN"
+        order_payload["status"] = exec_status
         print(
             f"[DRY-RUN] Approved order simulated: {symbol} {direction} | entry={entry} "
             f"| SL={sl} | TP={tp} | risk={args.risk_pct}%"
         )
     else:
+        exec_status, broker_detail = execute_live_order(order_payload)
+        exec_mode = "LIVE_HOOK"
+        order_payload["status"] = exec_status
+        order_payload["broker_detail"] = broker_detail
         print(
-            f"[LIVE-HOOK] Approved order marked ready for broker: {symbol} {direction} "
-            f"| entry={entry} | SL={sl} | TP={tp} | risk={args.risk_pct}%"
+            f"[LIVE-HOOK] status={exec_status} | {symbol} {direction} | entry={entry} "
+            f"| SL={sl} | TP={tp} | risk={args.risk_pct}% | detail={broker_detail}"
         )
+
+    update_signals_log(args.signals_file, signal_id, exec_status, "APPROVE", exec_mode)
+    update_queue_status(args.queue_file, signal_id, exec_status)
+    append_execution_log(args.exec_log_file, order_payload)
 
     send_ntfy_status(
         f"{exec_status}: {signal_id} | {symbol} {direction} @ {entry} (SL {sl}, TP {tp}, risk {args.risk_pct}%)"
@@ -263,4 +298,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-    
+        
