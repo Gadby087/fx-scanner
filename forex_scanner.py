@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Forex/Crypto Scanner AI prioritizing BOS, CHOCH, FVG, Liquidity Sweep, Order Block & Volume Profile."""
+"""Forex/Crypto Scanner AI prioritizing trend-aligned pullbacks & rejections with BOS/CHOCH/FVG/Sweep/OB/VP."""
 
 import argparse
 from datetime import datetime, timezone
@@ -78,7 +78,7 @@ def compute_volume_profile_metrics(
     atr: float,
     bins: int = 24,
 ) -> dict[str, float]:
-    """Build rolling volume-at-price profile to find POC and distance to high-volume nodes."""
+    """Build rolling volume-at-price profile to find POC, Value Area bounds, and HVN friction."""
     if len(closes) < 20 or atr <= 0:
         return {"poc": current_price, "vp_score": 0.50, "hvn_conflict": 0.0}
 
@@ -97,7 +97,6 @@ def compute_volume_profile_metrics(
     poc_idx = int(np.argmax(hist))
     poc_price = float(0.5 * (edges[poc_idx] + edges[poc_idx + 1]))
 
-    # High-volume node threshold (top 20% volume bins)
     hvn_thresh = float(np.percentile(hist, 80))
     hvn_centers = [
         float(0.5 * (edges[i] + edges[i + 1]))
@@ -105,13 +104,20 @@ def compute_volume_profile_metrics(
         if val >= hvn_thresh and val > 0
     ]
 
-    # Penalize if current price is sitting directly inside a dense HVN wall (< 0.35 ATR away)
-    near_hvn = any(abs(current_price - c) <= atr * 0.35 for c in hvn_centers)
+    near_hvn = any(abs(current_price - c) <= atr * 0.25 for c in hvn_centers)
     hvn_conflict = 1.0 if near_hvn else 0.0
 
-    # Reward clean positioning relative to POC (either reclaiming POC or trading with clear room)
+    near_poc = abs(current_price - poc_price) <= atr * 0.65
     dist_poc_atr = abs(current_price - poc_price) / max(atr, 1e-12)
-    vp_score = float(np.clip(0.55 + min(dist_poc_atr, 2.0) * 0.18 - hvn_conflict * 0.25, 0.15, 1.0))
+    vp_score = float(
+        np.clip(
+            0.55
+            + (0.20 if near_poc else min(dist_poc_atr, 2.0) * 0.12)
+            - hvn_conflict * 0.22,
+            0.15,
+            1.0,
+        )
+    )
 
     return {"poc": poc_price, "vp_score": vp_score, "hvn_conflict": hvn_conflict}
 
@@ -121,6 +127,7 @@ def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
     out["ema20"] = out["Close"].ewm(span=20, adjust=False).mean()
     out["ema50"] = out["Close"].ewm(span=50, adjust=False).mean()
     out["ema200"] = out["Close"].ewm(span=200, adjust=False).mean()
+    out["ema50_slope"] = out["ema50"].diff(3)
     out["mom_4"] = out["Close"].pct_change(4)
 
     prev_close = out["Close"].shift(1)
@@ -143,13 +150,11 @@ def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
         vol_med > 0, vol_num / vol_med.replace(0, np.nan), out["vol_ratio"]
     )
 
-    # Prior swing highs / lows (excluding current bar)
     out["swing_high_16"] = out["High"].shift(1).rolling(16, min_periods=8).max()
     out["swing_low_16"] = out["Low"].shift(1).rolling(16, min_periods=8).min()
     out["prev_swing_high"] = out["swing_high_16"].shift(1)
     out["prev_swing_low"] = out["swing_low_16"].shift(1)
 
-    # Fair Value Gaps (3-bar imbalance: candle[t-2] vs candle[t])
     high_lag2 = out["High"].shift(2)
     low_lag2 = out["Low"].shift(2)
     out["bull_fvg_low"] = high_lag2
@@ -164,21 +169,14 @@ def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
         (low_lag2 - out["High"]) >= out["atr"] * 0.15
     )
 
-    # Impulse / Order Block candidate (strong body candle preceding structure shift)
-    body = (out["Close"] - out["Open"]).abs()
     candle_range = (out["High"] - out["Low"]).replace(0, np.nan)
-    out["body_ratio"] = body / candle_range
-    out["strong_bull_impulse"] = (
-        (out["Close"] > out["Open"])
-        & (body >= out["atr"] * 0.85)
-        & (out["body_ratio"] >= 0.55)
-    )
-    out["strong_bear_impulse"] = (
-        (out["Close"] < out["Open"])
-        & (body >= out["atr"] * 0.85)
-        & (out["body_ratio"] >= 0.55)
-    )
+    body = (out["Close"] - out["Open"]).abs()
+    upper_wick = out["High"] - out[["Open", "Close"]].max(axis=1)
+    lower_wick = out[["Open", "Close"]].min(axis=1) - out["Low"]
 
+    out["body_ratio"] = body / candle_range
+    out["lower_wick_ratio"] = lower_wick / candle_range
+    out["upper_wick_ratio"] = upper_wick / candle_range
     return out
 
 
@@ -253,16 +251,32 @@ def get_macro_alignment(
     return float(np.clip(score, 0.0, 1.0))
 
 
-def detect_smc_confluence(
+def detect_smc_and_pullback_rejection(
     df: pd.DataFrame, idx_pos: int, direction: str, atr: float, entry: float
 ) -> dict[str, Any]:
-    """Score BOS, CHOCH, Liquidity Sweep, Valid Order Block, and FVG confluence."""
+    """Evaluate BOS, CHOCH, Liquidity Sweep, Valid OB, FVG, Pullback quality, and Rejection quality."""
     row = df.iloc[idx_pos]
     prev1 = df.iloc[idx_pos - 1] if idx_pos >= 1 else row
-    prev2 = df.iloc[idx_pos - 2] if idx_pos >= 2 else prev1
 
-    swing_high = float(row["swing_high_16"]) if pd.notna(row["swing_high_16"]) else float(row["High"])
-    swing_low = float(row["swing_low_16"]) if pd.notna(row["swing_low_16"]) else float(row["Low"])
+    open_px = float(row["Open"])
+    high_px = float(row["High"])
+    low_px = float(row["Low"])
+    ema20 = float(row["ema20"])
+    ema50 = float(row["ema50"])
+    ema200 = float(row["ema200"])
+
+    lower_wick_ratio = (
+        float(row["lower_wick_ratio"]) if pd.notna(row["lower_wick_ratio"]) else 0.0
+    )
+    upper_wick_ratio = (
+        float(row["upper_wick_ratio"]) if pd.notna(row["upper_wick_ratio"]) else 0.0
+    )
+    body_ratio = float(row["body_ratio"]) if pd.notna(row["body_ratio"]) else 0.0
+
+    swing_high = (
+        float(row["swing_high_16"]) if pd.notna(row["swing_high_16"]) else high_px
+    )
+    swing_low = float(row["swing_low_16"]) if pd.notna(row["swing_low_16"]) else low_px
     prev_swing_high = (
         float(row["prev_swing_high"]) if pd.notna(row["prev_swing_high"]) else swing_high
     )
@@ -276,20 +290,23 @@ def detect_smc_confluence(
     valid_ob = False
     fvg_present = False
     ob_anchor_price: float | None = None
+    invalidation_price: float | None = None
+
+    pullback_valid = False
+    rejection_valid = False
+    pullback_quality = 0.0
+    rejection_quality = 0.0
 
     if direction == "LONG":
-        # BOS: close breaks above recent swing high
         bos = entry > swing_high
-        # CHOCH: bearish prior bias (close < ema200 or lower swing) shifting upward through swing high
-        choch = (float(prev1["Close"]) < float(prev1["ema200"]) or swing_high < prev_swing_high) and (
-            entry > swing_high or float(row["Low"]) <= swing_low
-        )
-        # Liquidity Sweep: wick below swing_low / prev_swing_low with bullish reclaim above swing_low
-        swept_low = min(float(row["Low"]), float(prev1["Low"])) < min(swing_low, prev_swing_low)
-        reclaimed = entry > swing_low and float(row["Close"]) > float(row["Open"])
+        choch = (
+            float(prev1["Close"]) < float(prev1["ema200"]) or swing_high < prev_swing_high
+        ) and (entry > swing_high or low_px <= swing_low)
+
+        swept_low = min(low_px, float(prev1["Low"])) < min(swing_low, prev_swing_low)
+        reclaimed = entry > swing_low and entry > open_px
         liq_sweep = swept_low and reclaimed
 
-        # Valid Bullish Order Block: look back up to 8 bars for last bearish candle before an upward impulse
         look_start = max(idx_pos - 8, 1)
         for k in range(idx_pos - 1, look_start - 1, -1):
             k_row = df.iloc[k]
@@ -300,33 +317,75 @@ def detect_smc_confluence(
             ) >= atr * 0.65
             ob_low = float(k_row["Low"])
             ob_high = float(k_row["High"])
-            # Valid OB if unmitigated or price is currently testing/bouncing from OB zone
             not_blown_through = entry >= ob_low - atr * 0.15
-            touching_or_above = entry >= ob_low and float(row["Low"]) <= ob_high + atr * 0.35
+            touching_or_above = entry >= ob_low and low_px <= ob_high + atr * 0.35
             if is_bear_candle and impulse_after and not_blown_through and touching_or_above:
                 valid_ob = True
                 ob_anchor_price = ob_low
                 break
 
-        # Bullish FVG in recent 4 bars that hasn't been completely filled below
         for k in range(max(idx_pos - 3, 2), idx_pos + 1):
             k_row = df.iloc[k]
             if bool(k_row.get("has_bull_fvg", False)):
                 fvg_low = float(k_row["bull_fvg_low"])
                 fvg_high = float(k_row["bull_fvg_high"])
-                if entry >= fvg_low and float(row["Low"]) <= fvg_high + atr * 0.25:
+                if entry >= fvg_low and low_px <= fvg_high + atr * 0.25:
                     fvg_present = True
                     break
 
+        # Valid trend pullback: retraced into EMA20-EMA50 / demand / OB / FVG zone and held above EMA200
+        in_pullback_zone = (
+            low_px <= max(ema20, ema50) + atr * 0.25
+            and entry >= min(ema20, ema50) - atr * 0.45
+            and entry > ema200
+        )
+        bullish_continuation_close = entry > open_px and (
+            entry >= ema20 * 0.999 or valid_ob or fvg_present
+        )
+        if in_pullback_zone and bullish_continuation_close and low_px > swing_low - atr * 0.6:
+            pullback_valid = True
+            zone_dist = abs(entry - ema20) / max(atr, 1e-12)
+            pullback_quality = float(
+                np.clip(
+                    0.55
+                    + (0.20 if valid_ob or fvg_present else 0.05)
+                    + max(0.0, 0.25 - zone_dist * 0.15),
+                    0.0,
+                    1.0,
+                )
+            )
+
+        # Valid trend rejection: strong lower wick or sweep+reclaim rejecting downward pressure in an uptrend
+        strong_lower_wick = lower_wick_ratio >= 0.42 and entry > open_px and entry > ema200
+        if (strong_lower_wick or liq_sweep) and (
+            valid_ob or fvg_present or low_px <= ema50 + atr * 0.35
+        ):
+            rejection_valid = True
+            rejection_quality = float(
+                np.clip(
+                    0.50
+                    + min(lower_wick_ratio * 0.65, 0.30)
+                    + (0.15 if liq_sweep else 0.0)
+                    + (0.10 if valid_ob or fvg_present else 0.0),
+                    0.0,
+                    1.0,
+                )
+            )
+
+        invalidation_price = (
+            min(low_px, ob_anchor_price) if ob_anchor_price is not None else low_px
+        )
+
     else:  # SHORT
         bos = entry < swing_low
-        choch = (float(prev1["Close"]) > float(prev1["ema200"]) or swing_low > prev_swing_low) and (
-            entry < swing_low or float(row["High"]) >= swing_high
-        )
-        swept_high = max(float(row["High"]), float(prev1["High"])) > max(
+        choch = (
+            float(prev1["Close"]) > float(prev1["ema200"]) or swing_low > prev_swing_low
+        ) and (entry < swing_low or high_px >= swing_high)
+
+        swept_high = max(high_px, float(prev1["High"])) > max(
             swing_high, prev_swing_high
         )
-        reclaimed_short = entry < swing_high and float(row["Close"]) < float(row["Open"])
+        reclaimed_short = entry < swing_high and entry < open_px
         liq_sweep = swept_high and reclaimed_short
 
         look_start = max(idx_pos - 8, 1)
@@ -340,7 +399,7 @@ def detect_smc_confluence(
             ob_low = float(k_row["Low"])
             ob_high = float(k_row["High"])
             not_blown_through = entry <= ob_high + atr * 0.15
-            touching_or_below = entry <= ob_high and float(row["High"]) >= ob_low - atr * 0.35
+            touching_or_below = entry <= ob_high and high_px >= ob_low - atr * 0.35
             if is_bull_candle and impulse_down and not_blown_through and touching_or_below:
                 valid_ob = True
                 ob_anchor_price = ob_high
@@ -351,21 +410,76 @@ def detect_smc_confluence(
             if bool(k_row.get("has_bear_fvg", False)):
                 fvg_low = float(k_row["bear_fvg_low"])
                 fvg_high = float(k_row["bear_fvg_high"])
-                if entry <= fvg_high and float(row["High"]) >= fvg_low - atr * 0.25:
+                if entry <= fvg_high and high_px >= fvg_low - atr * 0.25:
                     fvg_present = True
                     break
 
-    # Weighted SMC confluence score (0.0 to 1.0):
-    # BOS/CHOCH (0.30) + Liquidity Sweep (0.25) + Valid OB (0.25) + FVG (0.20)
+        in_pullback_zone = (
+            high_px >= min(ema20, ema50) - atr * 0.25
+            and entry <= max(ema20, ema50) + atr * 0.45
+            and entry < ema200
+        )
+        bearish_continuation_close = entry < open_px and (
+            entry <= ema20 * 1.001 or valid_ob or fvg_present
+        )
+        if in_pullback_zone and bearish_continuation_close and high_px < swing_high + atr * 0.6:
+            pullback_valid = True
+            zone_dist = abs(entry - ema20) / max(atr, 1e-12)
+            pullback_quality = float(
+                np.clip(
+                    0.55
+                    + (0.20 if valid_ob or fvg_present else 0.05)
+                    + max(0.0, 0.25 - zone_dist * 0.15),
+                    0.0,
+                    1.0,
+                )
+            )
+
+        strong_upper_wick = upper_wick_ratio >= 0.42 and entry < open_px and entry < ema200
+        if (strong_upper_wick or liq_sweep) and (
+            valid_ob or fvg_present or high_px >= ema50 - atr * 0.35
+        ):
+            rejection_valid = True
+            rejection_quality = float(
+                np.clip(
+                    0.50
+                    + min(upper_wick_ratio * 0.65, 0.30)
+                    + (0.15 if liq_sweep else 0.0)
+                    + (0.10 if valid_ob or fvg_present else 0.0),
+                    0.0,
+                    1.0,
+                )
+            )
+
+        invalidation_price = (
+            max(high_px, ob_anchor_price) if ob_anchor_price is not None else high_px
+        )
+
     struct_shift_pts = 0.30 if (bos and choch) else (0.26 if (bos or choch) else 0.0)
     sweep_pts = 0.25 if liq_sweep else 0.0
     ob_pts = 0.25 if valid_ob else 0.0
     fvg_pts = 0.20 if fvg_present else 0.0
 
     smc_score = float(np.clip(struct_shift_pts + sweep_pts + ob_pts + fvg_pts, 0.0, 1.0))
+
+    if pullback_valid and rejection_valid:
+        pattern_mode = "TREND_PULLBACK_REJECTION"
+        pattern_score = max(pullback_quality, rejection_quality)
+    elif rejection_valid:
+        pattern_mode = "TREND_REJECTION"
+        pattern_score = rejection_quality
+    elif pullback_valid:
+        pattern_mode = "TREND_PULLBACK"
+        pattern_score = pullback_quality
+    else:
+        pattern_mode = ""
+        pattern_score = 0.0
+
     confirmations = [
         name
         for name, flag in [
+            ("PULLBACK", pullback_valid),
+            ("REJECTION", rejection_valid),
             ("BOS", bos),
             ("CHOCH", choch),
             ("LIQ_SWEEP", liq_sweep),
@@ -376,6 +490,10 @@ def detect_smc_confluence(
     ]
 
     return {
+        "pattern_mode": pattern_mode,
+        "pattern_score": pattern_score,
+        "pullback_valid": pullback_valid,
+        "rejection_valid": rejection_valid,
         "smc_score": smc_score,
         "bos": bos,
         "choch": choch,
@@ -383,6 +501,8 @@ def detect_smc_confluence(
         "valid_ob": valid_ob,
         "fvg_present": fvg_present,
         "ob_anchor_price": ob_anchor_price,
+        "invalidation_price": invalidation_price,
+        "body_ratio": body_ratio,
         "confirmations": confirmations,
     }
 
@@ -409,22 +529,16 @@ def evaluate_bar(
     row = df.iloc[idx_pos]
 
     entry = float(row["Close"])
-    open_px = float(row["Open"])
-    high_px = float(row["High"])
-    low_px = float(row["Low"])
     ema20 = float(row["ema20"])
     ema50 = float(row["ema50"])
     ema200 = float(row["ema200"])
+    ema50_slope = float(row["ema50_slope"]) if pd.notna(row["ema50_slope"]) else 0.0
     mom4 = float(row["mom_4"]) if pd.notna(row["mom_4"]) else 0.0
     atr = float(row["atr"])
     vol_ratio = float(row["vol_ratio"]) if pd.notna(row["vol_ratio"]) else 0.0
     part_ratio = (
         float(row["participation_ratio"]) if pd.notna(row["participation_ratio"]) else 1.0
     )
-    swing_high = (
-        float(row["swing_high_16"]) if pd.notna(row["swing_high_16"]) else high_px
-    )
-    swing_low = float(row["swing_low_16"]) if pd.notna(row["swing_low_16"]) else low_px
 
     if np.isnan(atr) or atr <= 0 or np.isnan(ema200) or vol_ratio < min_vol_ratio:
         return None
@@ -435,23 +549,51 @@ def evaluate_bar(
     if active_sessions_only and not is_active_session:
         return None
 
-    bull_bias = entry > ema200 and ema50 >= ema200 * 0.997 and mom4 > -0.0015
-    bear_bias = entry < ema200 and ema50 <= ema200 * 1.003 and mom4 < 0.0015
+    # Active trend alignment: price and moving averages ordered with non-adverse slope
+    bull_trend = (
+        entry > ema200
+        and ema20 >= ema50 * 0.998
+        and ema50 >= ema200 * 0.997
+        and ema50_slope >= -atr * 0.02
+        and mom4 > -0.002
+    )
+    bear_trend = (
+        entry < ema200
+        and ema20 <= ema50 * 1.002
+        and ema50 <= ema200 * 1.003
+        and ema50_slope <= atr * 0.02
+        and mom4 < 0.002
+    )
 
-    bull_smc = detect_smc_confluence(df, idx_pos, "LONG", atr, entry)
-    bear_smc = detect_smc_confluence(df, idx_pos, "SHORT", atr, entry)
+    bull_setup = (
+        detect_smc_and_pullback_rejection(df, idx_pos, "LONG", atr, entry)
+        if bull_trend
+        else None
+    )
+    bear_setup = (
+        detect_smc_and_pullback_rejection(df, idx_pos, "SHORT", atr, entry)
+        if bear_trend
+        else None
+    )
 
-    # Require meaningful SMC confluence (at least 2 priority pillars: BOS/CHOCH, Sweep, OB, FVG)
     direction = None
-    smc = None
-    if bull_bias and len(bull_smc["confirmations"]) >= 2 and bull_smc["smc_score"] >= 0.45:
+    setup_data = None
+    if (
+        bull_setup
+        and (bull_setup["pullback_valid"] or bull_setup["rejection_valid"])
+        and len(bull_setup["confirmations"]) >= 2
+    ):
         direction = "LONG"
-        smc = bull_smc
-    elif bear_bias and len(bear_smc["confirmations"]) >= 2 and bear_smc["smc_score"] >= 0.45:
+        setup_data = bull_setup
+    elif (
+        bear_setup
+        and (bear_setup["pullback_valid"] or bear_setup["rejection_valid"])
+        and len(bear_setup["confirmations"]) >= 2
+    ):
         direction = "SHORT"
-        smc = bear_smc
+        setup_data = bear_setup
 
-    if direction is None or smc is None:
+    if direction is None or setup_data is None:
         return None
 
     win_slice = df.iloc[max(idx_pos - 72, 0) : idx_pos + 1]
@@ -466,14 +608,19 @@ def evaluate_bar(
         atr=atr,
     )
 
-    sl_dist = atr * sl_atr
-    tp_dist = atr * tp_atr
-    if smc["ob_anchor_price"] is not None:
-        if direction == "LONG" and smc["ob_anchor_price"] < entry:
-            sl_dist = max(atr * 1.0, (entry - smc["ob_anchor_price"]) + atr * 0.35)
-        elif direction == "SHORT" and smc["ob_anchor_price"] > entry:
-            sl_dist = max(atr * 1.0, (smc["ob_anchor_price"] - entry) + atr * 0.35)
+    # Stop loss anchored to valid invalidation/OB boundary with ATR buffer, bounded for tradeability
+    inv_px = setup_data["invalidation_price"]
+    if inv_px is not None:
+        raw_dist = (
+            abs(entry - inv_px) + atr * 0.30
+            if direction == "LONG"
+            else abs(inv_px - entry) + atr * 0.30
+        )
+        sl_dist = float(np.clip(raw_dist, atr * 0.90, atr * (sl_atr * 1.15)))
+    else:
+        sl_dist = atr * sl_atr
 
+    tp_dist = max(atr * tp_atr, sl_dist * 1.6)
     stop_loss = (entry - sl_dist) if direction == "LONG" else (entry + sl_dist)
     take_profit = (entry + tp_dist) if direction == "LONG" else (entry - tp_dist)
 
@@ -505,27 +652,25 @@ def evaluate_bar(
     )
     macro_score = get_macro_alignment(context_dfs, symbol, direction)
     vp_score = float(vp["vp_score"])
-    smc_score = float(smc["smc_score"])
+    smc_score = float(setup_data["smc_score"])
+    pattern_score = float(setup_data["pattern_score"])
 
-    # Priority weighting:
-    # SMC (BOS/CHOCH + Sweep + OB + FVG): 44%
-    # Volume Profile: 18%
-    # Volatility & Participation: 14%
-    # Session: 10%
-    # Trend/Momentum: 8%
-    # Macro: 6%
     raw_conviction = (
-        smc_score * 0.44
-        + vp_score * 0.18
-        + vol_part_score * 0.14
-        + session_score * 0.10
-        + trend_mom_score * 0.08
-        + macro_score * 0.06
+        pattern_score * 0.24
+        + smc_score * 0.32
+        + vp_score * 0.16
+        + vol_part_score * 0.12
+        + session_score * 0.08
+        + trend_mom_score * 0.05
+        + macro_score * 0.03
     ) * 100.0
     conviction_score = round(float(np.clip(raw_conviction, 0.0, 99.9)), 1)
 
-    # Calibrate win probability tightly around confirmed SMC + Volume Profile confluence
-    confluence_bonus = (smc_score - 0.50) * 18.0 + (vp_score - 0.50) * 10.0
+    confluence_bonus = (
+        (smc_score - 0.50) * 16.0
+        + (pattern_score - 0.50) * 12.0
+        + (vp_score - 0.50) * 8.0
+    )
     raw_win_prob = (
         46.0
         + (conviction_score - 55.0) * 0.30
@@ -538,10 +683,12 @@ def evaluate_bar(
     bar_ts = dt_utc.strftime("%Y-%m-%d %H:%M UTC")
     bar_age_hours = round(max((now_utc - dt_utc).total_seconds() / 3600.0, 0.0), 1)
     signal_id = hashlib.sha256(
-        f"{symbol}|{dt_utc.isoformat()}|{direction}".encode("utf-8")
+        f"{symbol}|{dt_utc.isoformat()}|{direction}|{setup_data['pattern_mode']}".encode(
+            "utf-8"
+        )
     ).hexdigest()[:10]
 
-    setup_label = "+".join(smc["confirmations"]) if smc["confirmations"] else "SMC_CONFLUENCE"
+    setup_label = f"{setup_data['pattern_mode']}:{'+'.join(setup_data['confirmations'])}"
 
     return {
         "signal_id": signal_id,
@@ -552,7 +699,8 @@ def evaluate_bar(
         "session": session_name,
         "active_session": is_active_session,
         "setup": setup_label,
-        "confirmations": ",".join(smc["confirmations"]),
+        "pattern_mode": setup_data["pattern_mode"],
+        "confirmations": ",".join(setup_data["confirmations"]),
         "smc_score": round(smc_score, 2),
         "vp_score": round(vp_score, 2),
         "poc": round(float(vp["poc"]), 6),
@@ -684,7 +832,16 @@ def write_approval_queue(
     payload = {
         "updated_at": datetime.now(timezone.utc).isoformat(),
         "policy": "MANUAL_APPROVAL_REQUIRED_TOP_PER_ACTIVE_SESSION",
-        "priority_factors": ["BOS", "CHOCH", "FVG", "LIQ_SWEEP", "OB", "VOLUME_PROFILE"],
+        "priority_factors": [
+            "TREND_PULLBACK",
+            "TREND_REJECTION",
+            "BOS",
+            "CHOCH",
+            "FVG",
+            "LIQ_SWEEP",
+            "OB",
+            "VOLUME_PROFILE",
+        ],
         "current_utc_session": current_session,
         "active_session_window": session_active,
         "max_per_session": max_per_session,
@@ -711,7 +868,10 @@ def send_ntfy_alert(candidates: list[dict[str, Any]], session_name: str) -> None
         f"NetR {c['est_net_r']:+.2f}R | Score {c['conviction_score']} | Bar {c['bar_timestamp']} ({c['bar_age_hours']}h)"
         for c in candidates
     ]
-    body = f"Top {len(candidates)} SMC+VP setup(s) [{session_name}]:\n" + "\n".join(lines)
+    body = (
+        f"Top {len(candidates)} trend pullback/rejection setup(s) [{session_name}]:\n"
+        + "\n".join(lines)
+    )
     headers = {
         "Title": f"Scanner AI ({session_name}): {len(candidates)} Top Setup(s)",
         "Priority": "high",
@@ -729,7 +889,7 @@ def send_ntfy_alert(candidates: list[dict[str, Any]], session_name: str) -> None
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Forex/Crypto Scanner AI prioritizing BOS, CHOCH, FVG, Liquidity Sweep, Order Block & Volume Profile"
+        description="Forex/Crypto Scanner AI recognizing trend pullbacks & rejections with BOS/CHOCH/FVG/Sweep/OB/VP"
     )
     parser.add_argument("--fx-spread-bps", type=float, default=1.5)
     parser.add_argument("--crypto-spread-bps", type=float, default=11.0)
@@ -761,7 +921,7 @@ def main() -> None:
         f"| active_sessions_only={active_sessions_only} | lookback_bars={lookback_bars}"
     )
     log(
-        f"Priority: BOS + CHOCH + FVG + Liquidity Sweep + Order Block + Volume Profile "
+        f"Mode: Trend Pullback & Rejection + BOS/CHOCH/FVG/Sweep/OB/VP "
         f"| top {max_per_session} per active session"
     )
 
@@ -816,7 +976,7 @@ def main() -> None:
                 )
                 if cand is None:
                     log(
-                        f"[SCAN] {sym:8s}: no SMC+VP setup in last {lookback_bars} bar(s) "
+                        f"[SCAN] {sym:8s}: no trend pullback/rejection setup in last {lookback_bars} bar(s) "
                         f"(last_bar={last_bar_dt.strftime('%H:%M UTC')}, age={bar_age_h:.1f}h)"
                     )
                     continue
@@ -845,7 +1005,7 @@ def main() -> None:
         is_sel = any(s["signal_id"] == c["signal_id"] for s in selected)
         log(
             f"[SCAN] {c['symbol']:8s} | {c['direction']:5s} | {c['session']:14s} "
-            f"| {c['setup']:22s} | win%={c['win_prob_pct']:4.1f}% | score={c['conviction_score']:4.1f} "
+            f"| {c['setup']:34s} | win%={c['win_prob_pct']:4.1f}% | score={c['conviction_score']:4.1f} "
             f"| smc={c['smc_score']:.2f} vp={c['vp_score']:.2f} | net_R={c['est_net_r']:+.3f}R "
             f"| age={c['bar_age_hours']:4.1f}h | id={c['signal_id']} | selected={is_sel}"
         )
