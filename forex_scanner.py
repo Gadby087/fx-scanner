@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Forex/Crypto Scanner AI surfacing the top 2 highest-probability setups per active session."""
+"""Forex/Crypto Scanner AI surfacing top 2 high-probability setups per active session."""
 
 import argparse
 from datetime import datetime, timezone
@@ -94,6 +94,13 @@ def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+def to_utc_datetime(ts_val: Any) -> datetime:
+    ts = pd.Timestamp(ts_val)
+    if ts.tzinfo:
+        return ts.to_pydatetime().astimezone(timezone.utc)
+    return ts.to_pydatetime().replace(tzinfo=timezone.utc)
+
+
 def fetch_1h(ticker: str, period: str = "60d") -> pd.DataFrame:
     raw = yf.download(
         ticker,
@@ -155,7 +162,8 @@ def evaluate_bar(
     slippage_bps: float,
     carry_drag_pct: float,
     active_sessions_only: bool,
-    min_vol_ratio: float = 0.90,
+    now_utc: datetime,
+    min_vol_ratio: float = 0.85,
     hold_hours: int = 12,
     sl_atr: float = 1.4,
     tp_atr: float = 2.8,
@@ -179,12 +187,7 @@ def evaluate_bar(
     if np.isnan(atr) or atr <= 0 or np.isnan(ema200) or vol_ratio < min_vol_ratio:
         return None
 
-    idx_ts = pd.Timestamp(df.index[idx_pos])
-    dt_utc = (
-        idx_ts.to_pydatetime().astimezone(timezone.utc)
-        if idx_ts.tzinfo
-        else idx_ts.to_pydatetime().replace(tzinfo=timezone.utc)
-    )
+    dt_utc = to_utc_datetime(df.index[idx_pos])
     session_name, session_score, is_active_session = classify_session(dt_utc)
 
     if active_sessions_only and not is_active_session:
@@ -243,18 +246,19 @@ def evaluate_bar(
     ) * 100.0
     conviction_score = round(float(np.clip(raw_conviction, 0.0, 99.9)), 1)
 
-    # Estimated win probability (%) combining conviction, session edge, and cost-adjusted R
     raw_win_prob = 44.0 + (conviction_score - 50.0) * 0.42 + max(est_net_r - 1.0, 0.0) * 4.5
     win_prob_pct = round(float(np.clip(raw_win_prob, 45.0, 88.0)), 1)
 
-    bar_ts = str(df.index[idx_pos])
-    signal_id = hashlib.sha256(f"{symbol}|{bar_ts}|{direction}".encode("utf-8")).hexdigest()[:10]
+    bar_ts = dt_utc.strftime("%Y-%m-%d %H:%M UTC")
+    bar_age_hours = round(max((now_utc - dt_utc).total_seconds() / 3600.0, 0.0), 1)
+    signal_id = hashlib.sha256(f"{symbol}|{dt_utc.isoformat()}|{direction}".encode("utf-8")).hexdigest()[:10]
 
     return {
         "signal_id": signal_id,
-        "created_at": datetime.now(timezone.utc).isoformat(),
+        "created_at": now_utc.isoformat(),
         "utc_date": dt_utc.strftime("%Y-%m-%d"),
         "bar_timestamp": bar_ts,
+        "bar_age_hours": bar_age_hours,
         "session": session_name,
         "active_session": is_active_session,
         "setup": setup_type,
@@ -282,6 +286,7 @@ def evaluate_lookback(
     slippage_bps: float,
     carry_drag_pct: float,
     active_sessions_only: bool,
+    now_utc: datetime,
 ) -> dict[str, Any] | None:
     bars_to_check = max(int(lookback_bars), 1)
     start_pos = max(len(df) - bars_to_check, 0)
@@ -298,6 +303,7 @@ def evaluate_lookback(
             slippage_bps=slippage_bps,
             carry_drag_pct=carry_drag_pct,
             active_sessions_only=active_sessions_only,
+            now_utc=now_utc,
         )
         if cand is None:
             continue
@@ -311,25 +317,33 @@ def evaluate_lookback(
     return best_cand
 
 
-def load_session_alert_history(
-    signals_file: str,
-    today_utc: str,
-    session_name: str,
-) -> tuple[set[str], int]:
+def load_prior_alerts(signals_file: str) -> dict[str, dict[str, float]]:
     path = Path(signals_file)
     if not path.exists():
-        return set(), 0
+        return {}
     df = pd.read_csv(path)
     if df.empty or "signal_id" not in df.columns:
-        return set(), 0
+        return {}
 
-    all_ids = set(df["signal_id"].astype(str).tolist())
-    if "session" not in df.columns:
-        return all_ids, 0
+    prior: dict[str, dict[str, float]] = {}
+    for _, row in df.iterrows():
+        sid = str(row.get("signal_id", "")).strip()
+        if not sid:
+            continue
+        win_p = float(row["win_prob_pct"]) if "win_prob_pct" in df.columns and pd.notna(row["win_prob_pct"]) else 0.0
+        conv = float(row["conviction_score"]) if "conviction_score" in df.columns and pd.notna(row["conviction_score"]) else 0.0
+        prior[sid] = {"win_prob_pct": win_p, "conviction_score": conv}
+    return prior
 
-    date_col = df["utc_date"].astype(str) if "utc_date" in df.columns else df["created_at"].astype(str)
-    session_rows = df[date_col.str.startswith(today_utc) & (df["session"].astype(str) == session_name)]
-    return all_ids, len(session_rows)
+
+def should_alert_candidate(cand: dict[str, Any], prior_alerts: dict[str, dict[str, float]]) -> bool:
+    sid = str(cand["signal_id"])
+    if sid not in prior_alerts:
+        return True
+    prev = prior_alerts[sid]
+    win_gain = float(cand["win_prob_pct"]) - prev.get("win_prob_pct", 0.0)
+    conv_gain = float(cand["conviction_score"]) - prev.get("conviction_score", 0.0)
+    return win_gain >= 3.0 or conv_gain >= 5.0
 
 
 def append_signals_csv(path_str: str, candidates: list[dict[str, Any]]) -> None:
@@ -339,7 +353,7 @@ def append_signals_csv(path_str: str, candidates: list[dict[str, Any]]) -> None:
     df_new = pd.DataFrame(candidates)
     if path.exists():
         df_old = pd.read_csv(path)
-        merged = pd.concat([df_old, df_new], ignore_index=True).drop_duplicates(subset=["signal_id"])
+        merged = pd.concat([df_old, df_new], ignore_index=True)
         merged.to_csv(path, index=False)
     else:
         df_new.to_csv(path, index=False)
@@ -348,7 +362,6 @@ def append_signals_csv(path_str: str, candidates: list[dict[str, Any]]) -> None:
 def write_approval_queue(
     path_str: str,
     candidates: list[dict[str, Any]],
-    session_total: int,
     current_session: str,
     session_active: bool,
     max_per_session: int,
@@ -359,8 +372,8 @@ def write_approval_queue(
         "current_utc_session": current_session,
         "active_session_window": session_active,
         "max_per_session": max_per_session,
-        "session_signal_count_utc": session_total,
         "daily_limit_enabled": False,
+        "session_run_lockout_enabled": False,
         "candidates": candidates,
     }
     Path(path_str).write_text(json.dumps(payload, indent=2), encoding="utf-8")
@@ -373,12 +386,12 @@ def send_ntfy_alert(candidates: list[dict[str, Any]], session_name: str) -> None
         return
 
     lines = [
-        f"[{c['signal_id']}] {c['symbol']} {c['direction']} @ {c['entry']} "
-        f"(Win% {c['win_prob_pct']:.1f}%, SL {c['stop_loss']}, TP {c['take_profit']}, "
-        f"NetR {c['est_net_r']:+.2f}R, Score {c['conviction_score']})"
+        f"[{c['signal_id']}] {c['symbol']} {c['direction']} | Win {c['win_prob_pct']:.1f}% | "
+        f"Entry {c['entry']} | SL {c['stop_loss']} | TP {c['take_profit']} | "
+        f"NetR {c['est_net_r']:+.2f}R | Score {c['conviction_score']} | Bar {c['bar_timestamp']} ({c['bar_age_hours']}h)"
         for c in candidates
     ]
-    body = f"Top {len(candidates)} high-probability setup(s) for {session_name}:\n" + "\n".join(lines)
+    body = f"Top {len(candidates)} high-probability setup(s) [{session_name}]:\n" + "\n".join(lines)
     headers = {
         "Title": f"Scanner AI ({session_name}): {len(candidates)} Top Setup(s)",
         "Priority": "high",
@@ -403,6 +416,7 @@ def main() -> None:
     parser.add_argument("--min-conviction", type=float, default=55.0)
     parser.add_argument("--min-net-r", type=float, default=1.00)
     parser.add_argument("--min-win-prob", type=float, default=52.0)
+    parser.add_argument("--max-bar-age-hours", type=float, default=6.0)
     parser.add_argument("--lookback-bars", type=int, default=3)
     parser.add_argument("--active-sessions-only", type=str, default="true")
     parser.add_argument("--max-per-session", type=int, default=2)
@@ -417,27 +431,24 @@ def main() -> None:
     now_utc = datetime.now(timezone.utc)
     today_str = now_utc.strftime("%Y-%m-%d")
     current_session, _, session_active = classify_session(now_utc)
-    seen_signal_ids, session_logged_count = load_session_alert_history(
-        signals_file=args.signals_file,
-        today_utc=today_str,
-        session_name=current_session,
-    )
-    remaining_session_slots = max(max_per_session - session_logged_count, 0)
+    prior_alerts = load_prior_alerts(args.signals_file)
 
     print(f"Forex Scanner AI started at {now_utc.isoformat()} | UTC Date: {today_str}")
     print(
         f"Session: {current_session} (active={session_active}) "
         f"| active_sessions_only={active_sessions_only} | lookback_bars={lookback_bars}"
     )
-    print(
-        f"Session quota: top {max_per_session} per active session (no daily cap) "
-        f"| Logged in {current_session} today: {session_logged_count} | Remaining slots: {remaining_session_slots}"
-    )
+    print(f"Selection mode: top {max_per_session} fresh setups per active session (no daily cap)")
 
     context_dfs: dict[str, pd.DataFrame] = {}
     for ctx_key, ctx_ticker in CONTEXT_TICKERS.items():
         ctx_df = fetch_1h(ctx_ticker, period="60d")
-        if not ctx_df.empty:
+        if ctx_df.empty:
+            print(f"[DATA_WARN] context={ctx_key} ({ctx_ticker}) returned empty/short 1H series")
+        else:
+            last_ctx_dt = to_utc_datetime(ctx_df.index[-1])
+            age_h = (now_utc - last_ctx_dt).total_seconds() / 3600.0
+            print(f"[DATA_OK] context={ctx_key:4s} last_bar={last_ctx_dt.strftime('%Y-%m-%d %H:%M UTC')} (age={age_h:.1f}h)")
             context_dfs[ctx_key] = ctx_df
 
     evaluated: list[dict[str, Any]] = []
@@ -451,8 +462,16 @@ def main() -> None:
             for sym, ticker in mapping.items():
                 df = fetch_1h(ticker, period="60d")
                 if df.empty:
-                    print(f"[SCAN] {sym:8s}: no data")
+                    print(f"[DATA_WARN] {sym:8s} ({ticker}): empty or <220 1H bars")
                     continue
+                last_bar_dt = to_utc_datetime(df.index[-1])
+                bar_age_h = (now_utc - last_bar_dt).total_seconds() / 3600.0
+                if bar_age_h > args.max_bar_age_hours:
+                    print(
+                        f"[DATA_STALE] {sym:8s}: latest bar {last_bar_dt.strftime('%Y-%m-%d %H:%M UTC')} "
+                        f"is {bar_age_h:.1f}h old (> {args.max_bar_age_hours}h limit)"
+                    )
+
                 cand = evaluate_lookback(
                     symbol=sym,
                     group=group,
@@ -463,9 +482,13 @@ def main() -> None:
                     slippage_bps=args.slippage_bps,
                     carry_drag_pct=args.carry_drag_pct,
                     active_sessions_only=active_sessions_only,
+                    now_utc=now_utc,
                 )
                 if cand is None:
-                    print(f"[SCAN] {sym:8s}: no valid setup")
+                    print(
+                        f"[SCAN] {sym:8s}: no qualifying setup in last {lookback_bars} bar(s) "
+                        f"(last_bar={last_bar_dt.strftime('%H:%M UTC')}, age={bar_age_h:.1f}h)"
+                    )
                     continue
                 evaluated.append(cand)
 
@@ -475,9 +498,9 @@ def main() -> None:
     )
 
     selected: list[dict[str, Any]] = []
-    if remaining_session_slots > 0 and (not active_sessions_only or session_active):
+    if not active_sessions_only or session_active:
         for cand in evaluated:
-            if cand["signal_id"] in seen_signal_ids:
+            if not should_alert_candidate(cand, prior_alerts):
                 continue
             if (
                 cand["win_prob_pct"] >= args.min_win_prob
@@ -485,8 +508,7 @@ def main() -> None:
                 and cand["est_net_r"] >= args.min_net_r
             ):
                 selected.append(cand)
-                seen_signal_ids.add(cand["signal_id"])
-                if len(selected) >= remaining_session_slots:
+                if len(selected) >= max_per_session:
                     break
 
     for c in evaluated:
@@ -494,35 +516,16 @@ def main() -> None:
         print(
             f"[SCAN] {c['symbol']:8s} | {c['direction']:5s} | {c['session']:14s} "
             f"| {c['setup']:18s} | win%={c['win_prob_pct']:4.1f}% | score={c['conviction_score']:4.1f} "
-            f"| net_R={c['est_net_r']:+.3f}R | id={c['signal_id']} | selected={is_sel}"
+            f"| net_R={c['est_net_r']:+.3f}R | age={c['bar_age_hours']:4.1f}h | id={c['signal_id']} | selected={is_sel}"
         )
 
     append_signals_csv(args.signals_file, selected)
-    session_total = session_logged_count + len(selected)
     write_approval_queue(
         path_str=args.queue_file,
         candidates=selected,
-        session_total=session_total,
         current_session=current_session,
         session_active=session_active,
         max_per_session=max_per_session,
     )
     send_ntfy_alert(selected, current_session)
 
-    print("\n==== RESULTS ====")
-    print(
-        f"SESSION_SIGNALS | queued_now={len(selected):2d} | session_total={session_total:2d} "
-        f"| max_per_session={max_per_session} | session={current_session} | daily_cap=NONE | approval=MANUAL"
-    )
-    for c in selected:
-        print(
-            f"SIGNAL | id={c['signal_id']} | {c['symbol']:8s} | {c['direction']:5s} "
-            f"| win%={c['win_prob_pct']:4.1f}% | entry={c['entry']} | SL={c['stop_loss']} "
-            f"| TP={c['take_profit']} | net_R={c['est_net_r']:+.3f}R | score={c['conviction_score']:4.1f} "
-            f"| {c['session']} | {c['setup']}"
-        )
-
-
-if __name__ == "__main__":
-    main()
-        
