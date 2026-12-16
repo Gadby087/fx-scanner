@@ -1,5 +1,5 @@
 {
-  "updated_at": "2026-12-16T20:58:01.081275+00:00",
+  "updated_at": "2026-12-16T21:32:11.033832+00:00",
   "policy": "MANUAL_APPROVAL_REQUIRED_TOP_PER_ACTIVE_SESSION",
   "priority_factors": [
     "TREND_PULLBACK",
@@ -11,8 +11,8 @@
     "OB",
     "VOLUME_PROFILE"
   ],
-  "current_utc_session": "NEW_YORK",
-  "active_session_window": true,
+  "current_utc_session": "ASIAN_OFFPEAK",
+  "active_session_window": false,
   "max_per_session": 2,
   "daily_limit_enabled": false,
   "session_run_lockout_enabled": false,
