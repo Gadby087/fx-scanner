@@ -1,53 +1,10 @@
 {
-  "updated_at": "2026-12-16T11:12:53.081348+00:00",
+  "updated_at": "2026-12-16T11:31:38.610422+00:00",
   "policy": "MANUAL_APPROVAL_REQUIRED_TOP_PER_ACTIVE_SESSION",
   "current_utc_session": "LONDON",
   "active_session_window": true,
   "max_per_session": 2,
   "daily_limit_enabled": false,
   "session_run_lockout_enabled": false,
-  "candidates": [
-    {
-      "signal_id": "7d5a015985",
-      "created_at": "2026-12-16T11:12:50.781067+00:00",
-      "utc_date": "2026-12-16",
-      "bar_timestamp": "2026-12-16 10:00 UTC",
-      "bar_age_hours": 1.2,
-      "session": "LONDON",
-      "active_session": true,
-      "setup": "STRUCTURE_BREAKDOWN",
-      "group": "FX",
-      "symbol": "GBP/USD",
-      "direction": "SHORT",
-      "entry": 1.27621,
-      "stop_loss": 1.278094,
-      "take_profit": 1.272442,
-      "est_net_r": 1.851,
-      "win_prob_pct": 59.6,
-      "conviction_score": 78.0,
-      "approval_required": true,
-      "status": "PENDING_APPROVAL"
-    },
-    {
-      "signal_id": "3c30638205",
-      "created_at": "2026-12-16T11:12:50.781067+00:00",
-      "utc_date": "2026-12-16",
-      "bar_timestamp": "2026-12-16 11:00 UTC",
-      "bar_age_hours": 0.2,
-      "session": "LONDON",
-      "active_session": true,
-      "setup": "STRUCTURE_BREAKDOWN",
-      "group": "FX",
-      "symbol": "EUR/USD",
-      "direction": "SHORT",
-      "entry": 1.070893,
-      "stop_loss": 1.072244,
-      "take_profit": 1.068192,
-      "est_net_r": 1.825,
-      "win_prob_pct": 58.7,
-      "conviction_score": 76.2,
-      "approval_required": true,
-      "status": "PENDING_APPROVAL"
-    }
-  ]
+  "candidates": []
 }
