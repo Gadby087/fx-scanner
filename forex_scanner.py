@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Forex/Crypto Scanner AI with marked-up live chart alerts (BOS, CHOCH, OB, FVG, POC, Sweep, Entry/SL/TP)."""
+"""Forex/Crypto Scanner AI with marked-up live chart alerts (Trendline, BOS, CHOCH, OB/OD, FVG, Sweep, POC, Entry Confirmation)."""
 
 import argparse
 from datetime import datetime, timezone
@@ -270,7 +270,7 @@ def get_macro_alignment(
 def detect_smc_and_pullback_rejection(
     df: pd.DataFrame, idx_pos: int, direction: str, atr: float, entry: float
 ) -> dict[str, Any]:
-    """Evaluate BOS, CHOCH, Liquidity Sweep, Valid OB, FVG, Pullback & Rejection with exact coordinates."""
+    """Evaluate BOS, CHOCH, Liquidity Sweep, Valid OB/OD, FVG, Pullback & Rejection with exact coordinates."""
     row = df.iloc[idx_pos]
     prev1 = df.iloc[idx_pos - 1] if idx_pos >= 1 else row
 
@@ -311,7 +311,8 @@ def detect_smc_and_pullback_rejection(
     ob_zone: dict[str, Any] | None = None
     fvg_zone: dict[str, Any] | None = None
     sweep_point: dict[str, Any] | None = None
-    structure_level: float | None = None
+    bos_level: float | None = None
+    choch_level: float | None = None
 
     pullback_valid = False
     rejection_valid = False
@@ -323,11 +324,14 @@ def detect_smc_and_pullback_rejection(
     not_overextended_close = ext_from_ema20_atr <= 1.35
 
     if direction == "LONG":
-        structure_level = swing_high
         bos = entry > swing_high
+        if bos:
+            bos_level = swing_high
         choch = (
             float(prev1["Close"]) < float(prev1["ema200"]) or swing_high < prev_swing_high
         ) and (entry > swing_high or low_px <= swing_low)
+        if choch:
+            choch_level = prev_swing_high if swing_high < prev_swing_high else swing_high
 
         swept_low = min(low_px, float(prev1["Low"])) < min(swing_low, prev_swing_low)
         reclaimed = entry > swing_low and entry > open_px and not_overextended_close
@@ -365,7 +369,6 @@ def detect_smc_and_pullback_rejection(
                     fvg_zone = {"start_idx": max(k - 2, 0), "low": fvg_low, "high": fvg_high}
                     break
 
-        # Avoid tagging late spike candles that already ran far above entry/EMA20
         not_late_spike = not (
             (high_px - entry) > atr * 0.85 and entry > ema20 + atr * 0.75
         )
@@ -413,18 +416,20 @@ def detect_smc_and_pullback_rejection(
                 )
             )
 
-        # Anchor SL to nearby OB only when entry is reasonably close to that OB; otherwise use local swing/bar low
         if ob_anchor_price is not None and abs(entry - ob_anchor_price) <= atr * 2.2:
             invalidation_price = min(low_px, ob_anchor_price)
         else:
             invalidation_price = max(low_px, swing_low) if low_px < swing_low - atr * 0.8 else low_px
 
     else:  # SHORT
-        structure_level = swing_low
         bos = entry < swing_low
+        if bos:
+            bos_level = swing_low
         choch = (
             float(prev1["Close"]) > float(prev1["ema200"]) or swing_low > prev_swing_low
         ) and (entry < swing_low or high_px >= swing_high)
+        if choch:
+            choch_level = prev_swing_low if swing_low > prev_swing_low else swing_low
 
         swept_high = max(high_px, float(prev1["High"])) > max(
             swing_high, prev_swing_high
@@ -464,7 +469,6 @@ def detect_smc_and_pullback_rejection(
                     fvg_zone = {"start_idx": max(k - 2, 0), "low": fvg_low, "high": fvg_high}
                     break
 
-        # Avoid chasing late bounces after a sharp flush wick well below entry
         not_late_rebound = not (
             (entry - low_px) > atr * 0.85 and entry < ema20 - atr * 0.75
         )
@@ -512,7 +516,6 @@ def detect_smc_and_pullback_rejection(
                 )
             )
 
-        # Anchor SL to nearby OB only when entry is within reasonable proximity; otherwise use local high
         if ob_anchor_price is not None and abs(ob_anchor_price - entry) <= atr * 2.2:
             invalidation_price = max(high_px, ob_anchor_price)
         else:
@@ -569,7 +572,8 @@ def detect_smc_and_pullback_rejection(
         "confirmations": confirmations,
         "chart_meta": {
             "idx_pos": idx_pos,
-            "structure_level": structure_level,
+            "bos_level": bos_level,
+            "choch_level": choch_level,
             "ob_zone": ob_zone,
             "fvg_zone": fvg_zone,
             "sweep_point": sweep_point,
@@ -577,10 +581,81 @@ def detect_smc_and_pullback_rejection(
     }
 
 
+def _draw_trendline(
+    ax: plt.Axes, highs: np.ndarray, lows: np.ndarray, closes: np.ndarray, is_long: bool
+) -> None:
+    """Always draw a clear trendline connecting recent swing pivots (or regression fallback)."""
+    n_bars = len(closes)
+    if n_bars < 8:
+        return
+
+    series = lows if is_long else highs
+    pivots: list[tuple[int, float]] = []
+    for i in range(2, n_bars - 2):
+        window = series[i - 2 : i + 3]
+        if is_long and series[i] == np.min(window):
+            pivots.append((i, float(series[i])))
+        elif not is_long and series[i] == np.max(window):
+            pivots.append((i, float(series[i])))
+
+    if len(pivots) >= 2:
+        (x1, y1), (x2, y2) = pivots[0], pivots[-1]
+        if x2 > x1:
+            slope = (y2 - y1) / (x2 - x1)
+            x_end = n_bars - 0.5
+            y_end = y2 + slope * (x_end - x2)
+            ax.plot(
+                [x1, x_end],
+                [y1, y_end],
+                color="#38bdf8" if is_long else "#fb7185",
+                linestyle="--",
+                linewidth=1.5,
+                alpha=0.92,
+                zorder=4,
+            )
+            ax.text(
+                float(np.clip(x1 + 0.3, 0.5, max(0.5, n_bars - 12.0))),
+                y1,
+                " TRENDLINE",
+                color="#7dd3fc" if is_long else "#fda4af",
+                fontsize=7.5,
+                fontweight="bold",
+                va="top" if is_long else "bottom",
+                clip_on=True,
+                zorder=6,
+            )
+            return
+
+    # Fallback: linear regression trendline across visible bars
+    x_arr = np.arange(n_bars, dtype=float)
+    slope, intercept = np.polyfit(x_arr, closes, 1)
+    y_fit = slope * x_arr + intercept
+    ax.plot(
+        [0, n_bars - 0.5],
+        [y_fit[0], y_fit[-1]],
+        color="#38bdf8" if is_long else "#fb7185",
+        linestyle="--",
+        linewidth=1.4,
+        alpha=0.85,
+        zorder=4,
+    )
+    ax.text(
+        0.5,
+        y_fit[0],
+        " TRENDLINE",
+        color="#7dd3fc" if is_long else "#fda4af",
+        fontsize=7.5,
+        fontweight="bold",
+        va="bottom",
+        clip_on=True,
+        zorder=6,
+    )
+
+
 def render_signal_chart(
     df: pd.DataFrame, cand: dict[str, Any], out_dir: str = "charts"
 ) -> str | None:
-    """Render annotated dark-mode candlestick chart showing BOS/CHOCH, OB, FVG, POC, Sweep, Entry, SL & TP."""
+    """Render annotated dark-mode candlestick chart with Trendline, BOS, CHOCH, OB/OD, FVG, Sweep, POC & Entry Confirmation."""
     try:
         Path(out_dir).mkdir(parents=True, exist_ok=True)
         meta = cand.get("_chart_meta", {})
@@ -595,8 +670,9 @@ def render_signal_chart(
         n_bars = len(sub)
         x = np.arange(n_bars)
         sig_rel_x = max(0, min(n_bars - 1, sig_idx - start_idx))
+        is_long = cand["direction"] == "LONG"
 
-        fig, ax = plt.subplots(figsize=(11.5, 6.2), dpi=150)
+        fig, ax = plt.subplots(figsize=(11.8, 6.4), dpi=150)
         fig.patch.set_facecolor("#0f172a")
         ax.set_facecolor("#0f172a")
 
@@ -622,10 +698,14 @@ def render_signal_chart(
             ax.add_patch(rect)
 
         if "ema20" in sub.columns:
-            ax.plot(x, sub["ema20"].to_numpy(dtype=float), color="#38bdf8", linewidth=1.1, alpha=0.85, label="EMA 20")
+            ax.plot(x, sub["ema20"].to_numpy(dtype=float), color="#38bdf8", linewidth=1.0, alpha=0.65, label="EMA 20")
         if "ema50" in sub.columns:
-            ax.plot(x, sub["ema50"].to_numpy(dtype=float), color="#f59e0b", linewidth=1.1, alpha=0.85, label="EMA 50")
+            ax.plot(x, sub["ema50"].to_numpy(dtype=float), color="#f59e0b", linewidth=1.0, alpha=0.65, label="EMA 50")
 
+        # 1. Always draw Trendline
+        _draw_trendline(ax, highs, lows, closes, is_long=is_long)
+
+        # 2. OB / OD Zone
         ob_zone = meta.get("ob_zone")
         if ob_zone:
             ob_x0 = max(0, int(ob_zone["start_idx"]) - start_idx)
@@ -643,12 +723,11 @@ def render_signal_chart(
                 zorder=2,
             )
             ax.add_patch(ob_rect)
-            # Keep OB label well inside left and right plot boundaries
-            ob_label_x = float(np.clip(ob_x0 + 0.3, 0.8, max(0.8, n_bars - 15.0)))
+            ob_label_x = float(np.clip(ob_x0 + 0.3, 0.8, max(0.8, n_bars - 16.0)))
             ax.text(
                 ob_label_x,
                 ob_high,
-                f" OB ({ob_low:.5g} - {ob_high:.5g})",
+                f" OB/OD ({ob_low:.5g}-{ob_high:.5g})",
                 color="#e9d5ff",
                 fontsize=8,
                 fontweight="bold",
@@ -658,6 +737,7 @@ def render_signal_chart(
                 zorder=6,
             )
 
+        # 3. Valid FVG Zone
         fvg_zone = meta.get("fvg_zone")
         if fvg_zone:
             fvg_x0 = max(0, int(fvg_zone["start_idx"]) - start_idx)
@@ -675,11 +755,11 @@ def render_signal_chart(
                 zorder=2,
             )
             ax.add_patch(fvg_rect)
-            fvg_label_x = float(np.clip(fvg_x0 + 0.3, 0.8, max(0.8, n_bars - 10.0)))
+            fvg_label_x = float(np.clip(fvg_x0 + 0.3, 0.8, max(0.8, n_bars - 12.0)))
             ax.text(
                 fvg_label_x,
                 fvg_low,
-                " FVG",
+                " VALID FVG",
                 color="#67e8f9",
                 fontsize=8,
                 fontweight="bold",
@@ -689,25 +769,23 @@ def render_signal_chart(
                 zorder=6,
             )
 
-        struct_lvl = meta.get("structure_level")
-        has_bos = "BOS" in cand.get("confirmations", "")
-        has_choch = "CHOCH" in cand.get("confirmations", "")
-        if struct_lvl is not None and (has_bos or has_choch):
-            struct_lbl = "BOS + CHOCH" if (has_bos and has_choch) else ("BOS" if has_bos else "CHOCH")
+        # 4. BOS & CHOCH (drawn separately when present)
+        bos_lvl = meta.get("bos_level")
+        if bos_lvl is not None:
             line_x0 = max(0, sig_rel_x - 16)
             ax.plot(
                 [line_x0, n_bars - 0.5],
-                [float(struct_lvl), float(struct_lvl)],
+                [float(bos_lvl), float(bos_lvl)],
                 color="#f472b6",
                 linestyle="-.",
                 linewidth=1.2,
                 zorder=5,
             )
-            struct_label_x = float(np.clip(line_x0 + 0.3, 0.8, max(0.8, n_bars - 14.0)))
+            bos_label_x = float(np.clip(line_x0 + 0.3, 0.8, max(0.8, n_bars - 14.0)))
             ax.text(
-                struct_label_x,
-                float(struct_lvl),
-                f" {struct_lbl} ({float(struct_lvl):.5g})",
+                bos_label_x,
+                float(bos_lvl),
+                f" BOS ({float(bos_lvl):.5g})",
                 color="#f9a8d4",
                 fontsize=8,
                 fontweight="bold",
@@ -717,21 +795,46 @@ def render_signal_chart(
                 zorder=6,
             )
 
+        choch_lvl = meta.get("choch_level")
+        if choch_lvl is not None:
+            line_x0 = max(0, sig_rel_x - 20)
+            ax.plot(
+                [line_x0, n_bars - 0.5],
+                [float(choch_lvl), float(choch_lvl)],
+                color="#c084fc",
+                linestyle=":",
+                linewidth=1.3,
+                zorder=5,
+            )
+            choch_label_x = float(np.clip(line_x0 + 0.3, 0.8, max(0.8, n_bars - 15.0)))
+            ax.text(
+                choch_label_x,
+                float(choch_lvl),
+                f" CHOCH ({float(choch_lvl):.5g})",
+                color="#d8b4fe",
+                fontsize=8,
+                fontweight="bold",
+                ha="left",
+                va="top",
+                clip_on=True,
+                zorder=6,
+            )
+
+        # 5. Valid Liquidity Sweep
         sweep_pt = meta.get("sweep_point")
         if sweep_pt:
             sw_x = max(0, min(n_bars - 1, int(sweep_pt["idx"]) - start_idx))
             sw_px = float(sweep_pt["price"])
-            is_long = cand["direction"] == "LONG"
             ax.scatter(
                 [sw_x],
                 [sw_px],
                 color="#facc15",
-                s=65,
+                s=75,
                 marker="v" if not is_long else "^",
                 zorder=6,
             )
             ax.annotate(
-                "LIQ SWEEP",
+                "VALID LIQ SWEEP",
                 xy=(sw_x, sw_px),
                 xytext=(sw_x, sw_px),
                 color="#fde047",
@@ -742,6 +845,7 @@ def render_signal_chart(
                 clip_on=True,
             )
 
+        # 6. VP POC
         poc = float(cand["poc"])
         ax.axhline(poc, color="#fb923c", linestyle=":", linewidth=1.25, alpha=0.9, zorder=3)
         ax.text(
@@ -757,6 +861,7 @@ def render_signal_chart(
             zorder=6,
         )
 
+        # 7. Entry, SL, TP & Entry Confirmation Callout
         entry = float(cand["entry"])
         sl = float(cand["stop_loss"])
         tp = float(cand["take_profit"])
@@ -765,7 +870,31 @@ def render_signal_chart(
         ax.axhline(sl, color="#f43f5e", linestyle="--", linewidth=1.3, zorder=5)
         ax.axhline(tp, color="#10b981", linestyle="--", linewidth=1.3, zorder=5)
 
-        ax.scatter([sig_rel_x], [entry], color="#38bdf8", s=75, zorder=7)
+        ax.scatter(
+            [sig_rel_x],
+            [entry],
+            color="#22c55e" if is_long else "#ef4444",
+            edgecolor="#ffffff",
+            linewidth=0.8,
+            s=95,
+            marker="^" if is_long else "v",
+            zorder=7,
+        )
+
+        conf_text = cand.get("confirmations", "").replace(",", "+") or "CONFIRMED"
+        ax.text(
+            max(0.5, sig_rel_x - 0.6),
+            entry,
+            f"ENTRY CONF: {conf_text} ",
+            color="#f8fafc",
+            fontsize=7.5,
+            fontweight="bold",
+            ha="right",
+            va="bottom" if is_long else "top",
+            bbox=dict(boxstyle="round,pad=0.25", facecolor="#1e293b", edgecolor="#38bdf8", alpha=0.9),
+            clip_on=True,
+            zorder=8,
+        )
 
         right_x = n_bars - 0.3
         ax.text(right_x, entry, f" ENTRY {entry:.5g}", color="#f8fafc", fontsize=8.5, fontweight="bold", ha="left", va="center", clip_on=True)
@@ -781,11 +910,11 @@ def render_signal_chart(
         ax.set_xticks(tick_positions)
         ax.set_xticklabels(tick_labels, color="#94a3b8", fontsize=8)
         ax.tick_params(axis="y", colors="#94a3b8", labelsize=8)
-        ax.set_xlim(-1.4, n_bars + 6.0)
+        ax.set_xlim(-1.4, n_bars + 6.2)
 
         all_levels = [lows.min(), highs.max(), entry, sl, tp, poc]
         y_min, y_max = min(all_levels), max(all_levels)
-        pad = max((y_max - y_min) * 0.08, 1e-6)
+        pad = max((y_max - y_min) * 0.09, 1e-6)
         ax.set_ylim(y_min - pad, y_max + pad)
 
         ax.grid(True, color="#1e293b", linestyle="-", linewidth=0.6, alpha=0.8)
@@ -1141,13 +1270,14 @@ def write_approval_queue(
         "updated_at": datetime.now(timezone.utc).isoformat(),
         "policy": "MANUAL_APPROVAL_REQUIRED_TOP_PER_ACTIVE_SESSION",
         "priority_factors": [
+            "TRENDLINE",
             "TREND_PULLBACK",
             "TREND_REJECTION",
             "BOS",
             "CHOCH",
-            "FVG",
-            "LIQ_SWEEP",
-            "OB",
+            "OB_OD",
+            "VALID_FVG",
+            "VALID_LIQ_SWEEP",
             "VOLUME_PROFILE",
         ],
         "current_utc_session": current_session,
@@ -1265,7 +1395,7 @@ def main() -> None:
         f"| active_sessions_only={active_sessions_only} | lookback_bars={lookback_bars}"
     )
     log(
-        f"Mode: Trend Pullback & Rejection + Marked Chart Alerts (BOS/CHOCH/OB/FVG/POC/Sweep) "
+        f"Mode: Trendline + Pullback/Rejection + Marked Chart Alerts (BOS/CHOCH/OB-OD/FVG/POC/Sweep/Entry Conf) "
         f"| top {max_per_session} per active session"
     )
 
