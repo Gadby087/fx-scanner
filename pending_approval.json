@@ -1,5 +1,5 @@
 {
-  "updated_at": "2026-12-17T12:56:42.052797+00:00",
+  "updated_at": "2026-12-17T13:08:55.085855+00:00",
   "policy": "MANUAL_APPROVAL_REQUIRED_TOP_PER_ACTIVE_SESSION",
   "priority_factors": [
     "TREND_PULLBACK",
@@ -16,5 +16,60 @@
   "max_per_session": 2,
   "daily_limit_enabled": false,
   "session_run_lockout_enabled": false,
-  "candidates": []
+  "candidates": [
+    {
+      "signal_id": "bbf893f35f",
+      "created_at": "2026-12-17T13:08:52.288628+00:00",
+      "utc_date": "2026-12-17",
+      "bar_timestamp": "2026-12-17 12:00 UTC",
+      "bar_age_hours": 1.1,
+      "session": "LDN_NY_OVERLAP",
+      "active_session": true,
+      "setup": "TREND_PULLBACK:PULLBACK+BOS+OB",
+      "pattern_mode": "TREND_PULLBACK",
+      "confirmations": "PULLBACK,BOS,OB",
+      "smc_score": 0.51,
+      "vp_score": 0.79,
+      "poc": 0.836296,
+      "group": "FX",
+      "symbol": "EUR/GBP",
+      "direction": "LONG",
+      "entry": 0.83942,
+      "stop_loss": 0.837973,
+      "take_profit": 0.841937,
+      "est_net_r": 1.611,
+      "win_prob_pct": 56.6,
+      "conviction_score": 68.5,
+      "approval_required": true,
+      "status": "PENDING_APPROVAL",
+      "chart_path": "charts/EUR_GBP_bbf893f35f.png"
+    },
+    {
+      "signal_id": "5296e95fc9",
+      "created_at": "2026-12-17T13:08:52.288628+00:00",
+      "utc_date": "2026-12-17",
+      "bar_timestamp": "2026-12-17 12:00 UTC",
+      "bar_age_hours": 1.1,
+      "session": "LDN_NY_OVERLAP",
+      "active_session": true,
+      "setup": "TREND_PULLBACK:PULLBACK+BOS+OB",
+      "pattern_mode": "TREND_PULLBACK",
+      "confirmations": "PULLBACK,BOS,OB",
+      "smc_score": 0.51,
+      "vp_score": 0.79,
+      "poc": 207.85904,
+      "group": "FX",
+      "symbol": "GBP/JPY",
+      "direction": "SHORT",
+      "entry": 205.705002,
+      "stop_loss": 206.244175,
+      "take_profit": 204.76731,
+      "est_net_r": 1.655,
+      "win_prob_pct": 56.5,
+      "conviction_score": 67.9,
+      "approval_required": true,
+      "status": "PENDING_APPROVAL",
+      "chart_path": "charts/GBP_JPY_5296e95fc9.png"
+    }
+  ]
 }
