@@ -1,5 +1,5 @@
 {
-  "updated_at": "2026-12-17T08:44:38.694110+00:00",
+  "updated_at": "2026-12-17T09:18:59.954352+00:00",
   "policy": "MANUAL_APPROVAL_REQUIRED_TOP_PER_ACTIVE_SESSION",
   "priority_factors": [
     "TREND_PULLBACK",
@@ -16,5 +16,33 @@
   "max_per_session": 2,
   "daily_limit_enabled": false,
   "session_run_lockout_enabled": false,
-  "candidates": []
+  "candidates": [
+    {
+      "signal_id": "40d06cf50b",
+      "created_at": "2026-12-17T09:18:58.509629+00:00",
+      "utc_date": "2026-12-17",
+      "bar_timestamp": "2026-12-17 09:00 UTC",
+      "bar_age_hours": 0.3,
+      "session": "LONDON",
+      "active_session": true,
+      "setup": "TREND_PULLBACK:PULLBACK+CHOCH+LIQ_SWEEP",
+      "pattern_mode": "TREND_PULLBACK",
+      "confirmations": "PULLBACK,CHOCH,LIQ_SWEEP",
+      "smc_score": 0.51,
+      "vp_score": 0.79,
+      "poc": 1.284956,
+      "group": "FX",
+      "symbol": "GBP/USD",
+      "direction": "SHORT",
+      "entry": 1.278102,
+      "stop_loss": 1.279152,
+      "take_profit": 1.274837,
+      "est_net_r": 2.843,
+      "win_prob_pct": 57.4,
+      "conviction_score": 62.6,
+      "approval_required": true,
+      "status": "PENDING_APPROVAL",
+      "chart_path": "charts/GBP_USD_40d06cf50b.png"
+    }
+  ]
 }
