@@ -1,5 +1,5 @@
 {
-  "updated_at": "2026-12-17T16:37:45.284836+00:00",
+  "updated_at": "2026-12-17T17:28:27.069284+00:00",
   "policy": "MANUAL_APPROVAL_REQUIRED_TOP_PER_ACTIVE_SESSION",
   "priority_factors": [
     "TRENDLINE",
@@ -17,5 +17,33 @@
   "max_per_session": 2,
   "daily_limit_enabled": false,
   "session_run_lockout_enabled": false,
-  "candidates": []
+  "candidates": [
+    {
+      "signal_id": "387bfd58f6",
+      "created_at": "2026-12-17T17:28:22.044225+00:00",
+      "utc_date": "2026-12-17",
+      "bar_timestamp": "2026-12-17 17:00 UTC",
+      "bar_age_hours": 0.5,
+      "session": "NEW_YORK",
+      "active_session": true,
+      "setup": "TREND_PULLBACK:PULLBACK+OB",
+      "pattern_mode": "TREND_PULLBACK",
+      "confirmations": "PULLBACK,OB",
+      "smc_score": 0.25,
+      "vp_score": 0.79,
+      "poc": 0.836128,
+      "group": "FX",
+      "symbol": "EUR/GBP",
+      "direction": "LONG",
+      "entry": 0.8389,
+      "stop_loss": 0.837553,
+      "take_profit": 0.84195,
+      "est_net_r": 2.127,
+      "win_prob_pct": 53.2,
+      "conviction_score": 62.3,
+      "approval_required": true,
+      "status": "PENDING_APPROVAL",
+      "chart_path": "charts/EUR_GBP_387bfd58f6.png"
+    }
+  ]
 }
