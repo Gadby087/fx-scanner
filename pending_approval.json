@@ -1,5 +1,5 @@
 {
-  "updated_at": "2026-12-17T06:46:07.998411+00:00",
+  "updated_at": "2026-12-17T07:51:59.660871+00:00",
   "policy": "MANUAL_APPROVAL_REQUIRED_TOP_PER_ACTIVE_SESSION",
   "priority_factors": [
     "TREND_PULLBACK",
@@ -11,8 +11,8 @@
     "OB",
     "VOLUME_PROFILE"
   ],
-  "current_utc_session": "ASIAN_OFFPEAK",
-  "active_session_window": false,
+  "current_utc_session": "LONDON",
+  "active_session_window": true,
   "max_per_session": 2,
   "daily_limit_enabled": false,
   "session_run_lockout_enabled": false,
