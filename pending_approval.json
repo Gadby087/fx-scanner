@@ -1,14 +1,15 @@
 {
-  "updated_at": "2026-12-17T16:34:58.370196+00:00",
+  "updated_at": "2026-12-17T16:37:45.284836+00:00",
   "policy": "MANUAL_APPROVAL_REQUIRED_TOP_PER_ACTIVE_SESSION",
   "priority_factors": [
+    "TRENDLINE",
     "TREND_PULLBACK",
     "TREND_REJECTION",
     "BOS",
     "CHOCH",
-    "FVG",
-    "LIQ_SWEEP",
-    "OB",
+    "OB_OD",
+    "VALID_FVG",
+    "VALID_LIQ_SWEEP",
     "VOLUME_PROFILE"
   ],
   "current_utc_session": "NEW_YORK",
