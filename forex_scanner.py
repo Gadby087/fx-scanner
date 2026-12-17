@@ -318,6 +318,10 @@ def detect_smc_and_pullback_rejection(
     pullback_quality = 0.0
     rejection_quality = 0.0
 
+    safe_atr = max(atr, 1e-12)
+    ext_from_ema20_atr = abs(entry - ema20) / safe_atr
+    not_overextended_close = ext_from_ema20_atr <= 1.35
+
     if direction == "LONG":
         structure_level = swing_high
         bos = entry > swing_high
@@ -326,7 +330,7 @@ def detect_smc_and_pullback_rejection(
         ) and (entry > swing_high or low_px <= swing_low)
 
         swept_low = min(low_px, float(prev1["Low"])) < min(swing_low, prev_swing_low)
-        reclaimed = entry > swing_low and entry > open_px
+        reclaimed = entry > swing_low and entry > open_px and not_overextended_close
         liq_sweep = swept_low and reclaimed
         if liq_sweep:
             sweep_idx = idx_pos if low_px <= float(prev1["Low"]) else idx_pos - 1
@@ -361,17 +365,23 @@ def detect_smc_and_pullback_rejection(
                     fvg_zone = {"start_idx": max(k - 2, 0), "low": fvg_low, "high": fvg_high}
                     break
 
+        # Avoid tagging late spike candles that already ran far above entry/EMA20
+        not_late_spike = not (
+            (high_px - entry) > atr * 0.85 and entry > ema20 + atr * 0.75
+        )
         in_pullback_zone = (
             low_px <= max(ema20, ema50) + atr * 0.25
             and entry >= min(ema20, ema50) - atr * 0.45
             and entry > ema200
+            and not_overextended_close
+            and not_late_spike
         )
         bullish_continuation_close = entry > open_px and (
             entry >= ema20 * 0.999 or valid_ob or fvg_present
         )
         if in_pullback_zone and bullish_continuation_close and low_px > swing_low - atr * 0.6:
             pullback_valid = True
-            zone_dist = abs(entry - ema20) / max(atr, 1e-12)
+            zone_dist = abs(entry - ema20) / safe_atr
             pullback_quality = float(
                 np.clip(
                     0.55
@@ -382,7 +392,12 @@ def detect_smc_and_pullback_rejection(
                 )
             )
 
-        strong_lower_wick = lower_wick_ratio >= 0.42 and entry > open_px and entry > ema200
+        strong_lower_wick = (
+            lower_wick_ratio >= 0.42
+            and entry > open_px
+            and entry > ema200
+            and not_overextended_close
+        )
         if (strong_lower_wick or liq_sweep) and (
             valid_ob or fvg_present or low_px <= ema50 + atr * 0.35
         ):
@@ -398,9 +413,11 @@ def detect_smc_and_pullback_rejection(
                 )
             )
 
-        invalidation_price = (
-            min(low_px, ob_anchor_price) if ob_anchor_price is not None else low_px
-        )
+        # Anchor SL to nearby OB only when entry is reasonably close to that OB; otherwise use local swing/bar low
+        if ob_anchor_price is not None and abs(entry - ob_anchor_price) <= atr * 2.2:
+            invalidation_price = min(low_px, ob_anchor_price)
+        else:
+            invalidation_price = max(low_px, swing_low) if low_px < swing_low - atr * 0.8 else low_px
 
     else:  # SHORT
         structure_level = swing_low
@@ -412,7 +429,7 @@ def detect_smc_and_pullback_rejection(
         swept_high = max(high_px, float(prev1["High"])) > max(
             swing_high, prev_swing_high
         )
-        reclaimed_short = entry < swing_high and entry < open_px
+        reclaimed_short = entry < swing_high and entry < open_px and not_overextended_close
         liq_sweep = swept_high and reclaimed_short
         if liq_sweep:
             sweep_idx = idx_pos if high_px >= float(prev1["High"]) else idx_pos - 1
@@ -447,17 +464,23 @@ def detect_smc_and_pullback_rejection(
                     fvg_zone = {"start_idx": max(k - 2, 0), "low": fvg_low, "high": fvg_high}
                     break
 
+        # Avoid chasing late bounces after a sharp flush wick well below entry
+        not_late_rebound = not (
+            (entry - low_px) > atr * 0.85 and entry < ema20 - atr * 0.75
+        )
         in_pullback_zone = (
             high_px >= min(ema20, ema50) - atr * 0.25
             and entry <= max(ema20, ema50) + atr * 0.45
             and entry < ema200
+            and not_overextended_close
+            and not_late_rebound
         )
         bearish_continuation_close = entry < open_px and (
             entry <= ema20 * 1.001 or valid_ob or fvg_present
         )
         if in_pullback_zone and bearish_continuation_close and high_px < swing_high + atr * 0.6:
             pullback_valid = True
-            zone_dist = abs(entry - ema20) / max(atr, 1e-12)
+            zone_dist = abs(entry - ema20) / safe_atr
             pullback_quality = float(
                 np.clip(
                     0.55
@@ -468,7 +491,12 @@ def detect_smc_and_pullback_rejection(
                 )
             )
 
-        strong_upper_wick = upper_wick_ratio >= 0.42 and entry < open_px and entry < ema200
+        strong_upper_wick = (
+            upper_wick_ratio >= 0.42
+            and entry < open_px
+            and entry < ema200
+            and not_overextended_close
+        )
         if (strong_upper_wick or liq_sweep) and (
             valid_ob or fvg_present or high_px >= ema50 - atr * 0.35
         ):
@@ -484,9 +512,11 @@ def detect_smc_and_pullback_rejection(
                 )
             )
 
-        invalidation_price = (
-            max(high_px, ob_anchor_price) if ob_anchor_price is not None else high_px
-        )
+        # Anchor SL to nearby OB only when entry is within reasonable proximity; otherwise use local high
+        if ob_anchor_price is not None and abs(ob_anchor_price - entry) <= atr * 2.2:
+            invalidation_price = max(high_px, ob_anchor_price)
+        else:
+            invalidation_price = min(high_px, swing_high) if high_px > swing_high + atr * 0.8 else high_px
 
     struct_shift_pts = 0.30 if (bos and choch) else (0.26 if (bos or choch) else 0.0)
     sweep_pts = 0.25 if liq_sweep else 0.0
@@ -613,16 +643,19 @@ def render_signal_chart(
                 zorder=2,
             )
             ax.add_patch(ob_rect)
-            label_x = min(max(ob_x0 + 0.2, 0.4), max(0.4, n_bars - 14.0))
+            # Keep OB label well inside left and right plot boundaries
+            ob_label_x = float(np.clip(ob_x0 + 0.3, 0.8, max(0.8, n_bars - 15.0)))
             ax.text(
-                label_x,
+                ob_label_x,
                 ob_high,
                 f" OB ({ob_low:.5g} - {ob_high:.5g})",
                 color="#e9d5ff",
                 fontsize=8,
                 fontweight="bold",
+                ha="left",
                 va="bottom",
                 clip_on=True,
+                zorder=6,
             )
 
         fvg_zone = meta.get("fvg_zone")
@@ -642,14 +675,18 @@ def render_signal_chart(
                 zorder=2,
             )
             ax.add_patch(fvg_rect)
+            fvg_label_x = float(np.clip(fvg_x0 + 0.3, 0.8, max(0.8, n_bars - 10.0)))
             ax.text(
-                fvg_x0 + 0.2,
+                fvg_label_x,
                 fvg_low,
                 " FVG",
                 color="#67e8f9",
                 fontsize=8,
                 fontweight="bold",
+                ha="left",
                 va="top",
+                clip_on=True,
+                zorder=6,
             )
 
         struct_lvl = meta.get("structure_level")
@@ -666,14 +703,18 @@ def render_signal_chart(
                 linewidth=1.2,
                 zorder=5,
             )
+            struct_label_x = float(np.clip(line_x0 + 0.3, 0.8, max(0.8, n_bars - 14.0)))
             ax.text(
-                line_x0 + 0.2,
+                struct_label_x,
                 float(struct_lvl),
                 f" {struct_lbl} ({float(struct_lvl):.5g})",
                 color="#f9a8d4",
                 fontsize=8,
                 fontweight="bold",
+                ha="left",
                 va="bottom",
+                clip_on=True,
+                zorder=6,
             )
 
         sweep_pt = meta.get("sweep_point")
@@ -698,18 +739,22 @@ def render_signal_chart(
                 fontweight="bold",
                 ha="center",
                 va="top" if is_long else "bottom",
+                clip_on=True,
             )
 
         poc = float(cand["poc"])
         ax.axhline(poc, color="#fb923c", linestyle=":", linewidth=1.25, alpha=0.9, zorder=3)
         ax.text(
-            0.3,
+            0.2,
             poc,
             f" VP POC: {poc:.5g}",
             color="#fdba74",
             fontsize=8,
             fontweight="bold",
+            ha="left",
             va="bottom",
+            clip_on=True,
+            zorder=6,
         )
 
         entry = float(cand["entry"])
@@ -722,10 +767,10 @@ def render_signal_chart(
 
         ax.scatter([sig_rel_x], [entry], color="#38bdf8", s=75, zorder=7)
 
-        right_x = n_bars - 0.4
-        ax.text(right_x, entry, f" ENTRY {entry:.5g}", color="#f8fafc", fontsize=8.5, fontweight="bold", va="center")
-        ax.text(right_x, sl, f" SL {sl:.5g}", color="#fda4af", fontsize=8.5, fontweight="bold", va="center")
-        ax.text(right_x, tp, f" TP {tp:.5g}", color="#6ee7b7", fontsize=8.5, fontweight="bold", va="center")
+        right_x = n_bars - 0.3
+        ax.text(right_x, entry, f" ENTRY {entry:.5g}", color="#f8fafc", fontsize=8.5, fontweight="bold", ha="left", va="center", clip_on=True)
+        ax.text(right_x, sl, f" SL {sl:.5g}", color="#fda4af", fontsize=8.5, fontweight="bold", ha="left", va="center", clip_on=True)
+        ax.text(right_x, tp, f" TP {tp:.5g}", color="#6ee7b7", fontsize=8.5, fontweight="bold", ha="left", va="center", clip_on=True)
 
         tick_step = max(1, n_bars // 8)
         tick_positions = list(range(0, n_bars, tick_step))
@@ -736,7 +781,7 @@ def render_signal_chart(
         ax.set_xticks(tick_positions)
         ax.set_xticklabels(tick_labels, color="#94a3b8", fontsize=8)
         ax.tick_params(axis="y", colors="#94a3b8", labelsize=8)
-        ax.set_xlim(-1.2, n_bars + 5.2)
+        ax.set_xlim(-1.4, n_bars + 6.0)
 
         all_levels = [lows.min(), highs.max(), entry, sl, tp, poc]
         y_min, y_max = min(all_levels), max(all_levels)
