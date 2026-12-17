@@ -613,14 +613,16 @@ def render_signal_chart(
                 zorder=2,
             )
             ax.add_patch(ob_rect)
+            label_x = min(max(ob_x0 + 0.2, 0.4), max(0.4, n_bars - 14.0))
             ax.text(
-                ob_x0 + 0.2,
+                label_x,
                 ob_high,
                 f" OB ({ob_low:.5g} - {ob_high:.5g})",
                 color="#e9d5ff",
                 fontsize=8,
                 fontweight="bold",
                 va="bottom",
+                clip_on=True,
             )
 
         fvg_zone = meta.get("fvg_zone")
@@ -734,7 +736,7 @@ def render_signal_chart(
         ax.set_xticks(tick_positions)
         ax.set_xticklabels(tick_labels, color="#94a3b8", fontsize=8)
         ax.tick_params(axis="y", colors="#94a3b8", labelsize=8)
-        ax.set_xlim(-0.8, n_bars + 4.8)
+        ax.set_xlim(-1.2, n_bars + 5.2)
 
         all_levels = [lows.min(), highs.max(), entry, sl, tp, poc]
         y_min, y_max = min(all_levels), max(all_levels)
