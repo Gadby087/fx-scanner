@@ -12,7 +12,6 @@ from typing import Any
 
 import matplotlib
 matplotlib.use("Agg")
-import matplotlib.dates as mdates
 from matplotlib.patches import Rectangle
 import matplotlib.pyplot as plt
 import numpy as np
@@ -54,6 +53,12 @@ def parse_bool(value: Any, default: bool = True) -> bool:
     if text in {"0", "false", "no", "off", "n"}:
         return False
     return default
+
+
+def _clean_ntfy_header(text: str, max_len: int = 240) -> str:
+    single_line = " ".join(str(text).replace("\r", " ").replace("\n", " ").split())
+    ascii_only = single_line.encode("ascii", "ignore").decode("ascii")
+    return ascii_only[:max_len].strip()
 
 
 def compute_net_r_estimate(
@@ -297,7 +302,6 @@ def detect_smc_and_pullback_rejection(
     ob_anchor_price: float | None = None
     invalidation_price: float | None = None
 
-    # Coordinates for visual chart annotations
     ob_zone: dict[str, Any] | None = None
     fvg_zone: dict[str, Any] | None = None
     sweep_point: dict[str, Any] | None = None
@@ -560,7 +564,6 @@ def render_signal_chart(
         fig.patch.set_facecolor("#0f172a")
         ax.set_facecolor("#0f172a")
 
-        # Plot candlesticks
         opens = sub["Open"].to_numpy(dtype=float)
         highs = sub["High"].to_numpy(dtype=float)
         lows = sub["Low"].to_numpy(dtype=float)
@@ -582,13 +585,11 @@ def render_signal_chart(
             )
             ax.add_patch(rect)
 
-        # EMAs for trend context
         if "ema20" in sub.columns:
             ax.plot(x, sub["ema20"].to_numpy(dtype=float), color="#38bdf8", linewidth=1.1, alpha=0.85, label="EMA 20")
         if "ema50" in sub.columns:
             ax.plot(x, sub["ema50"].to_numpy(dtype=float), color="#f59e0b", linewidth=1.1, alpha=0.85, label="EMA 50")
 
-        # Order Block (OB) zone
         ob_zone = meta.get("ob_zone")
         if ob_zone:
             ob_x0 = max(0, int(ob_zone["start_idx"]) - start_idx)
@@ -616,7 +617,6 @@ def render_signal_chart(
                 va="bottom",
             )
 
-        # Fair Value Gap (FVG) zone
         fvg_zone = meta.get("fvg_zone")
         if fvg_zone:
             fvg_x0 = max(0, int(fvg_zone["start_idx"]) - start_idx)
@@ -644,7 +644,6 @@ def render_signal_chart(
                 va="top",
             )
 
-        # BOS / CHOCH structure line
         struct_lvl = meta.get("structure_level")
         has_bos = "BOS" in cand.get("confirmations", "")
         has_choch = "CHOCH" in cand.get("confirmations", "")
@@ -669,7 +668,6 @@ def render_signal_chart(
                 va="bottom",
             )
 
-        # Liquidity Sweep marker
         sweep_pt = meta.get("sweep_point")
         if sweep_pt:
             sw_x = max(0, min(n_bars - 1, int(sweep_pt["idx"]) - start_idx))
@@ -694,7 +692,6 @@ def render_signal_chart(
                 va="top" if is_long else "bottom",
             )
 
-        # Volume Profile POC line
         poc = float(cand["poc"])
         ax.axhline(poc, color="#fb923c", linestyle=":", linewidth=1.25, alpha=0.9, zorder=3)
         ax.text(
@@ -707,7 +704,6 @@ def render_signal_chart(
             va="bottom",
         )
 
-        # Entry, Stop Loss, Take Profit levels
         entry = float(cand["entry"])
         sl = float(cand["stop_loss"])
         tp = float(cand["take_profit"])
@@ -723,7 +719,6 @@ def render_signal_chart(
         ax.text(right_x, sl, f" SL {sl:.5g}", color="#fda4af", fontsize=8.5, fontweight="bold", va="center")
         ax.text(right_x, tp, f" TP {tp:.5g}", color="#6ee7b7", fontsize=8.5, fontweight="bold", va="center")
 
-        # Format axes & title
         tick_step = max(1, n_bars // 8)
         tick_positions = list(range(0, n_bars, tick_step))
         tick_labels = [
@@ -1123,46 +1118,63 @@ def send_ntfy_alert(candidates: list[dict[str, Any]], session_name: str) -> None
         return
 
     for c in candidates:
-        summary_msg = (
+        summary_msg = _clean_ntfy_header(
             f"[{c['signal_id']}] {c['symbol']} {c['direction']} ({c['setup']}) | "
-            f"Win {c['win_prob_pct']:.1f}% | Entry {c['entry']} | SL {c['stop_loss']} | "
+            f"Win {c['win_prob_pct']:.1f}% | E {c['entry']} | SL {c['stop_loss']} | "
             f"TP {c['take_profit']} | POC {c['poc']} | NetR {c['est_net_r']:+.2f}R | "
-            f"Score {c['conviction_score']} | Bar {c['bar_timestamp']} ({c['bar_age_hours']}h)"
+            f"Score {c['conviction_score']} | {c['bar_timestamp']} ({c['bar_age_hours']}h)",
+            max_len=360,
         )
-        chart_path = c.get("chart_path")
-        headers = {
-            "Title": f"{c['symbol']} {c['direction']} ({session_name}) - Win {c['win_prob_pct']:.1f}%",
+        title_msg = _clean_ntfy_header(
+            f"{c['symbol']} {c['direction']} ({session_name}) Win {c['win_prob_pct']:.1f}%",
+            max_len=120,
+        )
+        base_headers = {
+            "Title": title_msg,
             "Priority": "high",
-            "Tags": "chart_with_upwards_trend,fire",
+            "Tags": "chart_with_upwards_trend",
         }
-        try:
-            if chart_path and Path(chart_path).exists():
-                headers["Filename"] = Path(chart_path).name
-                headers["Message"] = summary_msg
+        chart_path = c.get("chart_path")
+        sent_image = False
+
+        if chart_path and Path(chart_path).exists():
+            img_headers = {
+                **base_headers,
+                "Filename": _clean_ntfy_header(Path(chart_path).name, max_len=80),
+                "Message": summary_msg,
+            }
+            try:
                 with open(chart_path, "rb") as img_fh:
                     resp = requests.put(
                         f"{server}/{topic}",
                         data=img_fh,
-                        headers=headers,
+                        headers=img_headers,
                         timeout=25,
                     )
                 resp.raise_for_status()
+                sent_image = True
                 log(
                     f"[NTFY] Sent annotated chart alert for {c['symbol']} [{c['signal_id']}] to '{server}/{topic}'."
                 )
-            else:
+            except requests.RequestException as exc:
+                log(
+                    f"[NTFY_WARN] Image PUT failed for {c['symbol']}: {exc}; retrying text alert."
+                )
+
+        if not sent_image:
+            try:
                 resp = requests.post(
                     f"{server}/{topic}",
                     data=summary_msg.encode("utf-8"),
-                    headers=headers,
+                    headers=base_headers,
                     timeout=15,
                 )
                 resp.raise_for_status()
                 log(
                     f"[NTFY] Sent text alert for {c['symbol']} [{c['signal_id']}] to '{server}/{topic}'."
                 )
-        except requests.RequestException as exc:
-            log(f"[NTFY_WARN] Failed to send alert for {c['symbol']}: {exc}")
+            except requests.RequestException as exc:
+                log(f"[NTFY_WARN] Failed to send alert for {c['symbol']}: {exc}")
 
 
 def main() -> None:
