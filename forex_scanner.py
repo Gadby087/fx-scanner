@@ -270,7 +270,7 @@ def get_macro_alignment(
 def detect_smc_and_pullback_rejection(
     df: pd.DataFrame, idx_pos: int, direction: str, atr: float, entry: float
 ) -> dict[str, Any]:
-    """Evaluate BOS, CHOCH, Liquidity Sweep, Valid OB/OD, FVG, Pullback & Rejection with exact coordinates."""
+    """Evaluate BOS, CHOCH, Liquidity Sweep, Valid OB/OD, FVG, Pullback & Rejection with pre-alert quality guards."""
     row = df.iloc[idx_pos]
     prev1 = df.iloc[idx_pos - 1] if idx_pos >= 1 else row
 
@@ -286,6 +286,12 @@ def detect_smc_and_pullback_rejection(
     )
     upper_wick_ratio = (
         float(row["upper_wick_ratio"]) if pd.notna(row["upper_wick_ratio"]) else 0.0
+    )
+    prev_upper_wick = (
+        float(prev1["upper_wick_ratio"]) if pd.notna(prev1["upper_wick_ratio"]) else 0.0
+    )
+    prev_lower_wick = (
+        float(prev1["lower_wick_ratio"]) if pd.notna(prev1["lower_wick_ratio"]) else 0.0
     )
     body_ratio = float(row["body_ratio"]) if pd.notna(row["body_ratio"]) else 0.0
 
@@ -321,7 +327,14 @@ def detect_smc_and_pullback_rejection(
 
     safe_atr = max(atr, 1e-12)
     ext_from_ema20_atr = abs(entry - ema20) / safe_atr
-    not_overextended_close = ext_from_ema20_atr <= 1.35
+    not_overextended_close = ext_from_ema20_atr <= 1.15
+
+    # Reject setups right after a sharp spike/exhaustion candle
+    no_post_spike_chop = not (
+        prev_upper_wick >= 0.45 and float(prev1["High"]) - entry > atr * 0.70
+    ) and not (
+        prev_lower_wick >= 0.45 and entry - float(prev1["Low"]) > atr * 0.70
+    )
 
     if direction == "LONG":
         bos = entry > swing_high
@@ -334,7 +347,12 @@ def detect_smc_and_pullback_rejection(
             choch_level = prev_swing_high if swing_high < prev_swing_high else swing_high
 
         swept_low = min(low_px, float(prev1["Low"])) < min(swing_low, prev_swing_low)
-        reclaimed = entry > swing_low and entry > open_px and not_overextended_close
+        reclaimed = (
+            entry > swing_low
+            and entry > open_px
+            and not_overextended_close
+            and no_post_spike_chop
+        )
         liq_sweep = swept_low and reclaimed
         if liq_sweep:
             sweep_idx = idx_pos if low_px <= float(prev1["Low"]) else idx_pos - 1
@@ -351,9 +369,18 @@ def detect_smc_and_pullback_rejection(
             ) >= atr * 0.65
             ob_low = float(k_row["Low"])
             ob_high = float(k_row["High"])
+            ob_mid = 0.5 * (ob_low + ob_high)
+            # Ensure price hasn't drifted far away from the OB/OD zone
+            close_to_ob = abs(entry - ob_mid) <= atr * 1.35
             not_blown_through = entry >= ob_low - atr * 0.15
             touching_or_above = entry >= ob_low and low_px <= ob_high + atr * 0.35
-            if is_bear_candle and impulse_after and not_blown_through and touching_or_above:
+            if (
+                is_bear_candle
+                and impulse_after
+                and not_blown_through
+                and touching_or_above
+                and close_to_ob
+            ):
                 valid_ob = True
                 ob_anchor_price = ob_low
                 ob_zone = {"start_idx": k, "low": ob_low, "high": ob_high}
@@ -370,44 +397,47 @@ def detect_smc_and_pullback_rejection(
                     break
 
         not_late_spike = not (
-            (high_px - entry) > atr * 0.85 and entry > ema20 + atr * 0.75
+            (high_px - entry) > atr * 0.65 or upper_wick_ratio >= 0.45
         )
         in_pullback_zone = (
-            low_px <= max(ema20, ema50) + atr * 0.25
-            and entry >= min(ema20, ema50) - atr * 0.45
+            low_px <= max(ema20, ema50) + atr * 0.20
+            and entry >= min(ema20, ema50) - atr * 0.35
             and entry > ema200
             and not_overextended_close
             and not_late_spike
+            and no_post_spike_chop
         )
         bullish_continuation_close = entry > open_px and (
             entry >= ema20 * 0.999 or valid_ob or fvg_present
         )
-        if in_pullback_zone and bullish_continuation_close and low_px > swing_low - atr * 0.6:
+        if in_pullback_zone and bullish_continuation_close and low_px > swing_low - atr * 0.5:
             pullback_valid = True
             zone_dist = abs(entry - ema20) / safe_atr
             pullback_quality = float(
                 np.clip(
-                    0.55
+                    0.58
                     + (0.20 if valid_ob or fvg_present else 0.05)
-                    + max(0.0, 0.25 - zone_dist * 0.15),
+                    + max(0.0, 0.22 - zone_dist * 0.16),
                     0.0,
                     1.0,
                 )
             )
 
         strong_lower_wick = (
-            lower_wick_ratio >= 0.42
+            lower_wick_ratio >= 0.45
             and entry > open_px
             and entry > ema200
             and not_overextended_close
+            and not_late_spike
+            and no_post_spike_chop
         )
         if (strong_lower_wick or liq_sweep) and (
-            valid_ob or fvg_present or low_px <= ema50 + atr * 0.35
+            valid_ob or fvg_present or low_px <= ema50 + atr * 0.30
         ):
             rejection_valid = True
             rejection_quality = float(
                 np.clip(
-                    0.50
+                    0.52
                     + min(lower_wick_ratio * 0.65, 0.30)
                     + (0.15 if liq_sweep else 0.0)
                     + (0.10 if valid_ob or fvg_present else 0.0),
@@ -416,10 +446,10 @@ def detect_smc_and_pullback_rejection(
                 )
             )
 
-        if ob_anchor_price is not None and abs(entry - ob_anchor_price) <= atr * 2.2:
+        if ob_anchor_price is not None and abs(entry - ob_anchor_price) <= atr * 1.8:
             invalidation_price = min(low_px, ob_anchor_price)
         else:
-            invalidation_price = max(low_px, swing_low) if low_px < swing_low - atr * 0.8 else low_px
+            invalidation_price = max(low_px, swing_low) if low_px < swing_low - atr * 0.7 else low_px
 
     else:  # SHORT
         bos = entry < swing_low
@@ -434,7 +464,12 @@ def detect_smc_and_pullback_rejection(
         swept_high = max(high_px, float(prev1["High"])) > max(
             swing_high, prev_swing_high
         )
-        reclaimed_short = entry < swing_high and entry < open_px and not_overextended_close
+        reclaimed_short = (
+            entry < swing_high
+            and entry < open_px
+            and not_overextended_close
+            and no_post_spike_chop
+        )
         liq_sweep = swept_high and reclaimed_short
         if liq_sweep:
             sweep_idx = idx_pos if high_px >= float(prev1["High"]) else idx_pos - 1
@@ -451,9 +486,17 @@ def detect_smc_and_pullback_rejection(
             ) >= atr * 0.65
             ob_low = float(k_row["Low"])
             ob_high = float(k_row["High"])
+            ob_mid = 0.5 * (ob_low + ob_high)
+            close_to_ob = abs(entry - ob_mid) <= atr * 1.35
             not_blown_through = entry <= ob_high + atr * 0.15
             touching_or_below = entry <= ob_high and high_px >= ob_low - atr * 0.35
-            if is_bull_candle and impulse_down and not_blown_through and touching_or_below:
+            if (
+                is_bull_candle
+                and impulse_down
+                and not_blown_through
+                and touching_or_below
+                and close_to_ob
+            ):
                 valid_ob = True
                 ob_anchor_price = ob_high
                 ob_zone = {"start_idx": k, "low": ob_low, "high": ob_high}
@@ -470,44 +513,47 @@ def detect_smc_and_pullback_rejection(
                     break
 
         not_late_rebound = not (
-            (entry - low_px) > atr * 0.85 and entry < ema20 - atr * 0.75
+            (entry - low_px) > atr * 0.65 or lower_wick_ratio >= 0.45
         )
         in_pullback_zone = (
-            high_px >= min(ema20, ema50) - atr * 0.25
-            and entry <= max(ema20, ema50) + atr * 0.45
+            high_px >= min(ema20, ema50) - atr * 0.20
+            and entry <= max(ema20, ema50) + atr * 0.35
             and entry < ema200
             and not_overextended_close
             and not_late_rebound
+            and no_post_spike_chop
         )
         bearish_continuation_close = entry < open_px and (
             entry <= ema20 * 1.001 or valid_ob or fvg_present
         )
-        if in_pullback_zone and bearish_continuation_close and high_px < swing_high + atr * 0.6:
+        if in_pullback_zone and bearish_continuation_close and high_px < swing_high + atr * 0.5:
             pullback_valid = True
             zone_dist = abs(entry - ema20) / safe_atr
             pullback_quality = float(
                 np.clip(
-                    0.55
+                    0.58
                     + (0.20 if valid_ob or fvg_present else 0.05)
-                    + max(0.0, 0.25 - zone_dist * 0.15),
+                    + max(0.0, 0.22 - zone_dist * 0.16),
                     0.0,
                     1.0,
                 )
             )
 
         strong_upper_wick = (
-            upper_wick_ratio >= 0.42
+            upper_wick_ratio >= 0.45
             and entry < open_px
             and entry < ema200
             and not_overextended_close
+            and not_late_rebound
+            and no_post_spike_chop
         )
         if (strong_upper_wick or liq_sweep) and (
-            valid_ob or fvg_present or high_px >= ema50 - atr * 0.35
+            valid_ob or fvg_present or high_px >= ema50 - atr * 0.30
         ):
             rejection_valid = True
             rejection_quality = float(
                 np.clip(
-                    0.50
+                    0.52
                     + min(upper_wick_ratio * 0.65, 0.30)
                     + (0.15 if liq_sweep else 0.0)
                     + (0.10 if valid_ob or fvg_present else 0.0),
@@ -516,10 +562,10 @@ def detect_smc_and_pullback_rejection(
                 )
             )
 
-        if ob_anchor_price is not None and abs(ob_anchor_price - entry) <= atr * 2.2:
+        if ob_anchor_price is not None and abs(ob_anchor_price - entry) <= atr * 1.8:
             invalidation_price = max(high_px, ob_anchor_price)
         else:
-            invalidation_price = min(high_px, swing_high) if high_px > swing_high + atr * 0.8 else high_px
+            invalidation_price = min(high_px, swing_high) if high_px > swing_high + atr * 0.7 else high_px
 
     struct_shift_pts = 0.30 if (bos and choch) else (0.26 if (bos or choch) else 0.0)
     sweep_pts = 0.25 if liq_sweep else 0.0
@@ -626,7 +672,6 @@ def _draw_trendline(
             )
             return
 
-    # Fallback: linear regression trendline across visible bars
     x_arr = np.arange(n_bars, dtype=float)
     slope, intercept = np.polyfit(x_arr, closes, 1)
     y_fit = slope * x_arr + intercept
@@ -702,10 +747,8 @@ def render_signal_chart(
         if "ema50" in sub.columns:
             ax.plot(x, sub["ema50"].to_numpy(dtype=float), color="#f59e0b", linewidth=1.0, alpha=0.65, label="EMA 50")
 
-        # 1. Always draw Trendline
         _draw_trendline(ax, highs, lows, closes, is_long=is_long)
 
-        # 2. OB / OD Zone
         ob_zone = meta.get("ob_zone")
         if ob_zone:
             ob_x0 = max(0, int(ob_zone["start_idx"]) - start_idx)
@@ -737,7 +780,6 @@ def render_signal_chart(
                 zorder=6,
             )
 
-        # 3. Valid FVG Zone
         fvg_zone = meta.get("fvg_zone")
         if fvg_zone:
             fvg_x0 = max(0, int(fvg_zone["start_idx"]) - start_idx)
@@ -769,7 +811,6 @@ def render_signal_chart(
                 zorder=6,
             )
 
-        # 4. BOS & CHOCH (drawn separately when present)
         bos_lvl = meta.get("bos_level")
         if bos_lvl is not None:
             line_x0 = max(0, sig_rel_x - 16)
@@ -820,7 +861,6 @@ def render_signal_chart(
                 zorder=6,
             )
 
-        # 5. Valid Liquidity Sweep
         sweep_pt = meta.get("sweep_point")
         if sweep_pt:
             sw_x = max(0, min(n_bars - 1, int(sweep_pt["idx"]) - start_idx))
@@ -845,7 +885,6 @@ def render_signal_chart(
                 clip_on=True,
             )
 
-        # 6. VP POC
         poc = float(cand["poc"])
         ax.axhline(poc, color="#fb923c", linestyle=":", linewidth=1.25, alpha=0.9, zorder=3)
         ax.text(
@@ -861,7 +900,6 @@ def render_signal_chart(
             zorder=6,
         )
 
-        # 7. Entry, SL, TP & Entry Confirmation Callout
         entry = float(cand["entry"])
         sl = float(cand["stop_loss"])
         tp = float(cand["take_profit"])
@@ -937,6 +975,24 @@ def render_signal_chart(
     except Exception as exc:
         log(f"[CHART_WARN] Could not render chart for {cand.get('symbol')}: {exc}")
         return None
+
+
+def _passes_pre_alert_sanity(cand: dict[str, Any], atr: float) -> bool:
+    """Block setups where price levels or structure geometry are misaligned or over-extended."""
+    entry = float(cand["entry"])
+    sl = float(cand["stop_loss"])
+    tp = float(cand["take_profit"])
+    direction = cand["direction"]
+    min_gap = max(atr * 0.15, 1e-6)
+
+    if direction == "LONG":
+        if not (sl < entry - min_gap and tp > entry + min_gap):
+            return False
+    else:
+        if not (sl > entry + min_gap and tp < entry - min_gap):
+            return False
+
+    return True
 
 
 def evaluate_bar(
@@ -1120,7 +1176,7 @@ def evaluate_bar(
 
     setup_label = f"{setup_data['pattern_mode']}:{'+'.join(setup_data['confirmations'])}"
 
-    return {
+    cand = {
         "signal_id": signal_id,
         "created_at": now_utc.isoformat(),
         "utc_date": dt_utc.strftime("%Y-%m-%d"),
@@ -1147,6 +1203,7 @@ def evaluate_bar(
         "status": "PENDING_APPROVAL",
         "_chart_meta": setup_data["chart_meta"],
     }
+    return cand if _passes_pre_alert_sanity(cand, atr) else None
 
 
 def evaluate_lookback(
@@ -1368,9 +1425,9 @@ def main() -> None:
     parser.add_argument("--crypto-spread-bps", type=float, default=11.0)
     parser.add_argument("--slippage-bps", type=float, default=0.5)
     parser.add_argument("--carry-drag-pct", type=float, default=1.5)
-    parser.add_argument("--min-conviction", type=float, default=55.0)
-    parser.add_argument("--min-net-r", type=float, default=1.00)
-    parser.add_argument("--min-win-prob", type=float, default=52.0)
+    parser.add_argument("--min-conviction", type=float, default=64.0)
+    parser.add_argument("--min-net-r", type=float, default=1.25)
+    parser.add_argument("--min-win-prob", type=float, default=56.0)
     parser.add_argument("--max-bar-age-hours", type=float, default=6.0)
     parser.add_argument("--lookback-bars", type=int, default=3)
     parser.add_argument("--active-sessions-only", type=str, default="true")
