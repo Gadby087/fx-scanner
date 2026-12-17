@@ -24,6 +24,12 @@ FX_SYMBOLS = {
     "AUD/USD": "AUDUSD=X",
     "GBP/USD": "GBPUSD=X",
     "USD/JPY": "USDJPY=X",
+    "EUR/JPY": "EURJPY=X",
+    "USD/CHF": "USDCHF=X",
+    "USD/CAD": "USDCAD=X",
+    "GBP/JPY": "GBPJPY=X",
+    "NZD/USD": "NZDUSD=X",
+    "EUR/GBP": "EURGBP=X",
 }
 
 CRYPTO_SYMBOLS = {
