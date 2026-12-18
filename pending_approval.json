@@ -1,9 +1,9 @@
 {
-  "updated_at": "2026-12-18T15:36:46.886928+00:00",
+  "updated_at": "2026-12-18T16:36:14.511010+00:00",
   "policy": "STRICT_DISCOUNT_SWEEP_OB_FVG_POC_NON_BLOCKING_CAPS",
   "strict_confluence": true,
   "enforce_caps": false,
-  "current_utc_session": "LDN_NY_OVERLAP",
+  "current_utc_session": "NEW_YORK",
   "active_session_window": true,
   "max_per_session": 2,
   "scanner_rating": {
