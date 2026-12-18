@@ -1,7 +1,7 @@
 {
-  "updated_at": "2026-12-18T11:55:28.753721+00:00",
+  "updated_at": "2026-12-18T12:47:18.369079+00:00",
   "policy": "MANUAL_APPROVAL_REQUIRED_SELF_RATED_CALIBRATED",
-  "current_utc_session": "LONDON",
+  "current_utc_session": "LDN_NY_OVERLAP",
   "active_session_window": true,
   "max_per_session": 2,
   "scanner_rating": {
