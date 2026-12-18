@@ -1,0 +1,23 @@
+{
+  "updated_at": "2026-12-18T11:30:58.071017+00:00",
+  "overall": {
+    "total_alerts": 0,
+    "pending": 0,
+    "wins": 0,
+    "losses": 0,
+    "expired": 0,
+    "decisive": 0,
+    "win_rate_pct": 50.0,
+    "avg_realized_r": 0.0,
+    "profit_factor": 1.0,
+    "smoothed_win_rate": 0.5,
+    "smoothed_avg_r": 0.0,
+    "rating_score": 44.3,
+    "grade": "D"
+  },
+  "recent_streak": "NEUTRAL",
+  "streak_delta_win_pct": 0.0,
+  "by_session": {},
+  "by_symbol": {},
+  "by_setup": {}
+}

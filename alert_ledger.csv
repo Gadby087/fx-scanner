@@ -1,0 +1,1 @@
+signal_id,created_at,bar_timestamp,symbol,group,direction,session,setup,pattern_mode,confirmations,entry,stop_loss,take_profit,poc,est_net_r,win_prob_pct,conviction_score,outcome,realized_r,exit_reason,bars_held,resolved_at
