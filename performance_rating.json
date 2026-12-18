@@ -1,8 +1,8 @@
 {
-  "updated_at": "2026-12-18T13:51:06.266531+00:00",
+  "updated_at": "2026-12-18T14:10:42.885040+00:00",
   "overall": {
-    "total_alerts": 0,
-    "pending": 0,
+    "total_alerts": 1,
+    "pending": 1,
     "wins": 0,
     "losses": 0,
     "expired": 0,
@@ -19,7 +19,58 @@
   "recent_streak": "NEUTRAL",
   "drift_flag": "OK",
   "streak_delta_win_pct": 0.0,
-  "by_session": {},
-  "by_symbol": {},
-  "by_setup": {}
+  "by_session": {
+    "LDN_NY_OVERLAP": {
+      "total_alerts": 1,
+      "pending": 1,
+      "wins": 0,
+      "losses": 0,
+      "expired": 0,
+      "decisive": 0,
+      "win_rate_pct": 50.0,
+      "avg_realized_r": 0.0,
+      "profit_factor": 1.0,
+      "brier_score": 0.25,
+      "smoothed_win_rate": 0.5,
+      "smoothed_avg_r": 0.0,
+      "rating_score": 44.3,
+      "grade": "D"
+    }
+  },
+  "by_symbol": {
+    "USD/JPY": {
+      "total_alerts": 1,
+      "pending": 1,
+      "wins": 0,
+      "losses": 0,
+      "expired": 0,
+      "decisive": 0,
+      "win_rate_pct": 50.0,
+      "avg_realized_r": 0.0,
+      "profit_factor": 1.0,
+      "brier_score": 0.25,
+      "smoothed_win_rate": 0.5,
+      "smoothed_avg_r": 0.0,
+      "rating_score": 44.3,
+      "grade": "D"
+    }
+  },
+  "by_setup": {
+    "TREND_PULLBACK": {
+      "total_alerts": 1,
+      "pending": 1,
+      "wins": 0,
+      "losses": 0,
+      "expired": 0,
+      "decisive": 0,
+      "win_rate_pct": 50.0,
+      "avg_realized_r": 0.0,
+      "profit_factor": 1.0,
+      "brier_score": 0.25,
+      "smoothed_win_rate": 0.5,
+      "smoothed_avg_r": 0.0,
+      "rating_score": 44.3,
+      "grade": "D"
+    }
+  }
 }
