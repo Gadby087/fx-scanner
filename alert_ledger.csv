@@ -1,1 +1,2 @@
 signal_id,created_at,bar_timestamp,symbol,group,direction,session,setup,pattern_mode,confirmations,entry,fill_price,stop_loss,take_profit,poc,regime,pd_zone,mtf_4h_bias,est_net_r,raw_win_prob_pct,win_prob_pct,conviction_score,outcome,realized_r,exit_reason,bars_held,resolved_at
+e21376e999,2026-12-18T13:51:01.915059+00:00,2026-12-18 13:00 UTC,USD/JPY,FX,LONG,LDN_NY_OVERLAP,TREND_PULLBACK:PULLBACK+BOS+OB,TREND_PULLBACK,"PULLBACK,BOS,OB",161.671997,,161.386096,162.343028,162.108799,EXPANSION,PREMIUM(0.60),BULLISH,2.222,56.7,56.7,65.5,PENDING,,,0,
