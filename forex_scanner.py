@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Forex/Crypto Scanner AI with marked-up live chart alerts + closed-loop outcome tracking & self-rating."""
+"""Forex/Crypto Scanner AI with MTF, P/D, news guard, exposure caps, manual MT5 logging & calibration."""
 
 import argparse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -43,6 +43,11 @@ CONTEXT_TICKERS = {
     "btc": "BTC-USD",
 }
 
+NEWS_CALENDAR_URLS = [
+    "https://nfs.faireconomy.media/ff_calendar_thisweek.json",
+    "https://nfs.faireconomy.media/ff_calendar_nextweek.json",
+]
+
 LEDGER_COLUMNS = [
     "signal_id",
     "created_at",
@@ -55,10 +60,15 @@ LEDGER_COLUMNS = [
     "pattern_mode",
     "confirmations",
     "entry",
+    "fill_price",
     "stop_loss",
     "take_profit",
     "poc",
+    "regime",
+    "pd_zone",
+    "mtf_4h_bias",
     "est_net_r",
+    "raw_win_prob_pct",
     "win_prob_pct",
     "conviction_score",
     "outcome",
@@ -92,6 +102,21 @@ def _clean_ntfy_header(text: str, max_len: int = 240) -> str:
     return ascii_only[:max_len].strip()
 
 
+def to_utc_datetime(ts_val: Any) -> datetime:
+    ts = pd.Timestamp(ts_val)
+    if ts.tzinfo:
+        return ts.to_pydatetime().astimezone(timezone.utc)
+    return ts.to_pydatetime().replace(tzinfo=timezone.utc)
+
+
+def symbol_currencies(symbol: str) -> set[str]:
+    parts = [p.strip().upper() for p in symbol.split("/")]
+    out = {p for p in parts if p}
+    if "BTC" in out or "ETH" in out:
+        out.add("CRYPTO")
+    return out
+
+
 def compute_net_r_estimate(
     entry: float,
     sl_dist: float,
@@ -119,7 +144,6 @@ def compute_volume_profile_metrics(
     atr: float,
     bins: int = 24,
 ) -> dict[str, float]:
-    """Build rolling volume-at-price profile to find POC and HVN friction."""
     if len(closes) < 20 or atr <= 0:
         return {"poc": current_price, "vp_score": 0.50, "hvn_conflict": 0.0}
 
@@ -131,7 +155,6 @@ def compute_volume_profile_metrics(
     typical = (highs + lows + closes) / 3.0
     weights = np.where(volumes > 0, volumes, 1.0)
     hist, edges = np.histogram(typical, bins=bins, range=(low_min, high_max), weights=weights)
-
     if hist.sum() <= 0:
         return {"poc": current_price, "vp_score": 0.50, "hvn_conflict": 0.0}
 
@@ -159,7 +182,6 @@ def compute_volume_profile_metrics(
             1.0,
         )
     )
-
     return {"poc": poc_price, "vp_score": vp_score, "hvn_conflict": hvn_conflict}
 
 
@@ -221,13 +243,6 @@ def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def to_utc_datetime(ts_val: Any) -> datetime:
-    ts = pd.Timestamp(ts_val)
-    if ts.tzinfo:
-        return ts.to_pydatetime().astimezone(timezone.utc)
-    return ts.to_pydatetime().replace(tzinfo=timezone.utc)
-
-
 def fetch_1h(ticker: str, period: str = "60d") -> pd.DataFrame:
     try:
         raw = yf.download(
@@ -250,6 +265,108 @@ def fetch_1h(ticker: str, period: str = "60d") -> pd.DataFrame:
     if len(df) < 220:
         return pd.DataFrame()
     return add_indicators(df)
+
+
+def compute_4h_bias(df_1h: pd.DataFrame, at_dt: datetime) -> str:
+    """Resample 1H bars up to at_dt into 4H OHLC and classify trend bias."""
+    sub = df_1h[df_1h.index <= at_dt]
+    if len(sub) < 40:
+        return "NEUTRAL"
+    ohlc = (
+        sub[["Open", "High", "Low", "Close"]]
+        .resample("4h", label="left", closed="left")
+        .agg({"Open": "first", "High": "max", "Low": "min", "Close": "last"})
+        .dropna()
+    )
+    if len(ohlc) < 25:
+        return "NEUTRAL"
+    ema20 = ohlc["Close"].ewm(span=20, adjust=False).mean()
+    ema50 = ohlc["Close"].ewm(span=50, adjust=False).mean()
+    c = float(ohlc["Close"].iloc[-1])
+    e20 = float(ema20.iloc[-1])
+    e50 = float(ema50.iloc[-1])
+    if c > e20 and e20 >= e50 * 0.999:
+        return "BULLISH"
+    if c < e20 and e20 <= e50 * 1.001:
+        return "BEARISH"
+    return "NEUTRAL"
+
+
+def compute_premium_discount(df: pd.DataFrame, idx_pos: int, price: float) -> tuple[str, float]:
+    win = df.iloc[max(idx_pos - 48, 0) : idx_pos + 1]
+    hi = float(win["High"].max())
+    lo = float(win["Low"].min())
+    if hi <= lo:
+        return "EQUILIBRIUM", 0.50
+    pos = float(np.clip((price - lo) / (hi - lo), 0.0, 1.0))
+    if pos <= 0.45:
+        return "DISCOUNT", pos
+    if pos >= 0.55:
+        return "PREMIUM", pos
+    return "EQUILIBRIUM", pos
+
+
+def classify_regime(df: pd.DataFrame, idx_pos: int) -> tuple[str, float, float]:
+    row = df.iloc[idx_pos]
+    vol_ratio = float(row["vol_ratio"]) if pd.notna(row["vol_ratio"]) else 1.0
+    atr_prev = float(df["atr"].iloc[max(idx_pos - 6, 0)])
+    atr_now = float(row["atr"])
+    atr_growth = (atr_now / max(atr_prev, 1e-12)) - 1.0
+
+    if vol_ratio >= 1.35 or atr_growth >= 0.25:
+        return "EXPANSION", 1.55, 3.20
+    if vol_ratio <= 0.95 and atr_growth <= 0.05:
+        return "COMPRESSION", 1.25, 2.40
+    return "TREND", 1.40, 2.80
+
+
+def fetch_high_impact_events() -> list[dict[str, Any]]:
+    events: list[dict[str, Any]] = []
+    for url in NEWS_CALENDAR_URLS:
+        try:
+            resp = requests.get(url, timeout=8)
+            resp.raise_for_status()
+            rows = resp.json()
+            if not isinstance(rows, list):
+                continue
+            for r in rows:
+                impact = str(r.get("impact", "")).strip().lower()
+                if impact != "high":
+                    continue
+                ccy = str(r.get("country", "")).strip().upper()
+                dt_str = str(r.get("date", "")).strip()
+                if not ccy or not dt_str:
+                    continue
+                try:
+                    ev_dt = to_utc_datetime(dt_str)
+                except Exception:
+                    continue
+                events.append(
+                    {
+                        "currency": ccy,
+                        "title": str(r.get("title", "")).strip(),
+                        "time_utc": ev_dt,
+                    }
+                )
+        except Exception as exc:
+            log(f"[NEWS_WARN] Calendar fetch skipped ({url}): {exc}")
+    return events
+
+
+def is_news_blackout(
+    symbol: str,
+    bar_dt: datetime,
+    events: list[dict[str, Any]],
+    window_minutes: int = 45,
+) -> tuple[bool, str]:
+    ccys = symbol_currencies(symbol)
+    delta = timedelta(minutes=max(window_minutes, 5))
+    for ev in events:
+        if ev["currency"] not in ccys:
+            continue
+        if abs(bar_dt - ev["time_utc"]) <= delta:
+            return True, f"{ev['currency']}:{ev['title']}"
+    return False, ""
 
 
 def classify_session(ts_utc: datetime) -> tuple[str, float, bool]:
@@ -305,30 +422,16 @@ def detect_smc_and_pullback_rejection(
     ema50 = float(row["ema50"])
     ema200 = float(row["ema200"])
 
-    lower_wick_ratio = (
-        float(row["lower_wick_ratio"]) if pd.notna(row["lower_wick_ratio"]) else 0.0
-    )
-    upper_wick_ratio = (
-        float(row["upper_wick_ratio"]) if pd.notna(row["upper_wick_ratio"]) else 0.0
-    )
-    prev_upper_wick = (
-        float(prev1["upper_wick_ratio"]) if pd.notna(prev1["upper_wick_ratio"]) else 0.0
-    )
-    prev_lower_wick = (
-        float(prev1["lower_wick_ratio"]) if pd.notna(prev1["lower_wick_ratio"]) else 0.0
-    )
+    lower_wick_ratio = float(row["lower_wick_ratio"]) if pd.notna(row["lower_wick_ratio"]) else 0.0
+    upper_wick_ratio = float(row["upper_wick_ratio"]) if pd.notna(row["upper_wick_ratio"]) else 0.0
+    prev_upper_wick = float(prev1["upper_wick_ratio"]) if pd.notna(prev1["upper_wick_ratio"]) else 0.0
+    prev_lower_wick = float(prev1["lower_wick_ratio"]) if pd.notna(prev1["lower_wick_ratio"]) else 0.0
     body_ratio = float(row["body_ratio"]) if pd.notna(row["body_ratio"]) else 0.0
 
-    swing_high = (
-        float(row["swing_high_16"]) if pd.notna(row["swing_high_16"]) else high_px
-    )
+    swing_high = float(row["swing_high_16"]) if pd.notna(row["swing_high_16"]) else high_px
     swing_low = float(row["swing_low_16"]) if pd.notna(row["swing_low_16"]) else low_px
-    prev_swing_high = (
-        float(row["prev_swing_high"]) if pd.notna(row["prev_swing_high"]) else swing_high
-    )
-    prev_swing_low = (
-        float(row["prev_swing_low"]) if pd.notna(row["prev_swing_low"]) else swing_low
-    )
+    prev_swing_high = float(row["prev_swing_high"]) if pd.notna(row["prev_swing_high"]) else swing_high
+    prev_swing_low = float(row["prev_swing_low"]) if pd.notna(row["prev_swing_low"]) else swing_low
 
     bos = False
     choch = False
@@ -350,9 +453,7 @@ def detect_smc_and_pullback_rejection(
     rejection_quality = 0.0
 
     safe_atr = max(atr, 1e-12)
-    ext_from_ema20_atr = abs(entry - ema20) / safe_atr
-    not_overextended_close = ext_from_ema20_atr <= 1.15
-
+    not_overextended_close = (abs(entry - ema20) / safe_atr) <= 1.15
     no_post_spike_chop = not (
         prev_upper_wick >= 0.45 and float(prev1["High"]) - entry > atr * 0.70
     ) and not (
@@ -370,38 +471,25 @@ def detect_smc_and_pullback_rejection(
             choch_level = prev_swing_high if swing_high < prev_swing_high else swing_high
 
         swept_low = min(low_px, float(prev1["Low"])) < min(swing_low, prev_swing_low)
-        reclaimed = (
-            entry > swing_low
-            and entry > open_px
-            and not_overextended_close
-            and no_post_spike_chop
-        )
-        liq_sweep = swept_low and reclaimed
+        liq_sweep = swept_low and entry > swing_low and entry > open_px and not_overextended_close and no_post_spike_chop
         if liq_sweep:
             sweep_idx = idx_pos if low_px <= float(prev1["Low"]) else idx_pos - 1
-            sweep_px = min(low_px, float(prev1["Low"]))
-            sweep_point = {"idx": sweep_idx, "price": sweep_px, "level": swing_low}
+            sweep_point = {"idx": sweep_idx, "price": min(low_px, float(prev1["Low"])), "level": swing_low}
 
-        look_start = max(idx_pos - 8, 1)
-        for k in range(idx_pos - 1, look_start - 1, -1):
+        for k in range(idx_pos - 1, max(idx_pos - 8, 1) - 1, -1):
             k_row = df.iloc[k]
             next_row = df.iloc[k + 1]
-            is_bear_candle = float(k_row["Close"]) < float(k_row["Open"])
             impulse_after = float(next_row["Close"]) > float(k_row["High"]) and (
                 float(next_row["Close"]) - float(next_row["Open"])
             ) >= atr * 0.65
-            ob_low = float(k_row["Low"])
-            ob_high = float(k_row["High"])
-            ob_mid = 0.5 * (ob_low + ob_high)
-            close_to_ob = abs(entry - ob_mid) <= atr * 1.35
-            not_blown_through = entry >= ob_low - atr * 0.15
-            touching_or_above = entry >= ob_low and low_px <= ob_high + atr * 0.35
+            ob_low, ob_high = float(k_row["Low"]), float(k_row["High"])
             if (
-                is_bear_candle
+                float(k_row["Close"]) < float(k_row["Open"])
                 and impulse_after
-                and not_blown_through
-                and touching_or_above
-                and close_to_ob
+                and entry >= ob_low - atr * 0.15
+                and entry >= ob_low
+                and low_px <= ob_high + atr * 0.35
+                and abs(entry - 0.5 * (ob_low + ob_high)) <= atr * 1.35
             ):
                 valid_ob = True
                 ob_anchor_price = ob_low
@@ -411,113 +499,59 @@ def detect_smc_and_pullback_rejection(
         for k in range(max(idx_pos - 3, 2), idx_pos + 1):
             k_row = df.iloc[k]
             if bool(k_row.get("has_bull_fvg", False)):
-                fvg_low = float(k_row["bull_fvg_low"])
-                fvg_high = float(k_row["bull_fvg_high"])
+                fvg_low, fvg_high = float(k_row["bull_fvg_low"]), float(k_row["bull_fvg_high"])
                 if entry >= fvg_low and low_px <= fvg_high + atr * 0.25:
                     fvg_present = True
                     fvg_zone = {"start_idx": max(k - 2, 0), "low": fvg_low, "high": fvg_high}
                     break
 
-        not_late_spike = not (
-            (high_px - entry) > atr * 0.65 or upper_wick_ratio >= 0.45
-        )
-        in_pullback_zone = (
+        not_late_spike = not ((high_px - entry) > atr * 0.65 or upper_wick_ratio >= 0.45)
+        if (
             low_px <= max(ema20, ema50) + atr * 0.20
             and entry >= min(ema20, ema50) - atr * 0.35
             and entry > ema200
             and not_overextended_close
             and not_late_spike
             and no_post_spike_chop
-        )
-        bullish_continuation_close = entry > open_px and (
-            entry >= ema20 * 0.999 or valid_ob or fvg_present
-        )
-        if in_pullback_zone and bullish_continuation_close and low_px > swing_low - atr * 0.5:
-            pullback_valid = True
-            zone_dist = abs(entry - ema20) / safe_atr
-            pullback_quality = float(
-                np.clip(
-                    0.58
-                    + (0.20 if valid_ob or fvg_present else 0.05)
-                    + max(0.0, 0.22 - zone_dist * 0.16),
-                    0.0,
-                    1.0,
-                )
-            )
-
-        strong_lower_wick = (
-            lower_wick_ratio >= 0.45
             and entry > open_px
-            and entry > ema200
-            and not_overextended_close
-            and not_late_spike
-            and no_post_spike_chop
-        )
-        if (strong_lower_wick or liq_sweep) and (
-            valid_ob or fvg_present or low_px <= ema50 + atr * 0.30
+            and (entry >= ema20 * 0.999 or valid_ob or fvg_present)
+            and low_px > swing_low - atr * 0.5
         ):
+            pullback_valid = True
+            pullback_quality = float(np.clip(0.58 + (0.20 if valid_ob or fvg_present else 0.05) + max(0.0, 0.22 - (abs(entry - ema20) / safe_atr) * 0.16), 0.0, 1.0))
+
+        strong_lower_wick = lower_wick_ratio >= 0.45 and entry > open_px and entry > ema200 and not_overextended_close and not_late_spike and no_post_spike_chop
+        if (strong_lower_wick or liq_sweep) and (valid_ob or fvg_present or low_px <= ema50 + atr * 0.30):
             rejection_valid = True
-            rejection_quality = float(
-                np.clip(
-                    0.52
-                    + min(lower_wick_ratio * 0.65, 0.30)
-                    + (0.15 if liq_sweep else 0.0)
-                    + (0.10 if valid_ob or fvg_present else 0.0),
-                    0.0,
-                    1.0,
-                )
-            )
+            rejection_quality = float(np.clip(0.52 + min(lower_wick_ratio * 0.65, 0.30) + (0.15 if liq_sweep else 0.0) + (0.10 if valid_ob or fvg_present else 0.0), 0.0, 1.0))
 
-        if ob_anchor_price is not None and abs(entry - ob_anchor_price) <= atr * 1.8:
-            invalidation_price = min(low_px, ob_anchor_price)
-        else:
-            invalidation_price = max(low_px, swing_low) if low_px < swing_low - atr * 0.7 else low_px
-
+        invalidation_price = min(low_px, ob_anchor_price) if (ob_anchor_price is not None and abs(entry - ob_anchor_price) <= atr * 1.8) else low_px
     else:
         bos = entry < swing_low
         if bos:
             bos_level = swing_low
-        choch = (
-            float(prev1["Close"]) > float(prev1["ema200"]) or swing_low > prev_swing_low
-        ) and (entry < swing_low or high_px >= swing_high)
+        choch = (float(prev1["Close"]) > float(prev1["ema200"]) or swing_low > prev_swing_low) and (entry < swing_low or high_px >= swing_high)
         if choch:
             choch_level = prev_swing_low if swing_low > prev_swing_low else swing_low
 
-        swept_high = max(high_px, float(prev1["High"])) > max(
-            swing_high, prev_swing_high
-        )
-        reclaimed_short = (
-            entry < swing_high
-            and entry < open_px
-            and not_overextended_close
-            and no_post_spike_chop
-        )
-        liq_sweep = swept_high and reclaimed_short
+        swept_high = max(high_px, float(prev1["High"])) > max(swing_high, prev_swing_high)
+        liq_sweep = swept_high and entry < swing_high and entry < open_px and not_overextended_close and no_post_spike_chop
         if liq_sweep:
             sweep_idx = idx_pos if high_px >= float(prev1["High"]) else idx_pos - 1
-            sweep_px = max(high_px, float(prev1["High"]))
-            sweep_point = {"idx": sweep_idx, "price": sweep_px, "level": swing_high}
+            sweep_point = {"idx": sweep_idx, "price": max(high_px, float(prev1["High"])), "level": swing_high}
 
-        look_start = max(idx_pos - 8, 1)
-        for k in range(idx_pos - 1, look_start - 1, -1):
+        for k in range(idx_pos - 1, max(idx_pos - 8, 1) - 1, -1):
             k_row = df.iloc[k]
             next_row = df.iloc[k + 1]
-            is_bull_candle = float(k_row["Close"]) > float(k_row["Open"])
-            impulse_down = float(next_row["Close"]) < float(k_row["Low"]) and (
-                float(k_row["Open"]) - float(next_row["Close"])
-            ) >= atr * 0.65
-            ob_low = float(k_row["Low"])
-            ob_high = float(k_row["High"])
-            ob_mid = 0.5 * (ob_low + ob_high)
-            close_to_ob = abs(entry - ob_mid) <= atr * 1.35
-            not_blown_through = entry <= ob_high + atr * 0.15
-            touching_or_below = entry <= ob_high and high_px >= ob_low - atr * 0.35
+            impulse_down = float(next_row["Close"]) < float(k_row["Low"]) and (float(k_row["Open"]) - float(next_row["Close"])) >= atr * 0.65
+            ob_low, ob_high = float(k_row["Low"]), float(k_row["High"])
             if (
-                is_bull_candle
+                float(k_row["Close"]) > float(k_row["Open"])
                 and impulse_down
-                and not_blown_through
-                and touching_or_below
-                and close_to_ob
+                and entry <= ob_high + atr * 0.15
+                and entry <= ob_high
+                and high_px >= ob_low - atr * 0.35
+                and abs(entry - 0.5 * (ob_low + ob_high)) <= atr * 1.35
             ):
                 valid_ob = True
                 ob_anchor_price = ob_high
@@ -527,87 +561,45 @@ def detect_smc_and_pullback_rejection(
         for k in range(max(idx_pos - 3, 2), idx_pos + 1):
             k_row = df.iloc[k]
             if bool(k_row.get("has_bear_fvg", False)):
-                fvg_low = float(k_row["bear_fvg_low"])
-                fvg_high = float(k_row["bear_fvg_high"])
+                fvg_low, fvg_high = float(k_row["bear_fvg_low"]), float(k_row["bear_fvg_high"])
                 if entry <= fvg_high and high_px >= fvg_low - atr * 0.25:
                     fvg_present = True
                     fvg_zone = {"start_idx": max(k - 2, 0), "low": fvg_low, "high": fvg_high}
                     break
 
-        not_late_rebound = not (
-            (entry - low_px) > atr * 0.65 or lower_wick_ratio >= 0.45
-        )
-        in_pullback_zone = (
+        not_late_rebound = not ((entry - low_px) > atr * 0.65 or lower_wick_ratio >= 0.45)
+        if (
             high_px >= min(ema20, ema50) - atr * 0.20
             and entry <= max(ema20, ema50) + atr * 0.35
             and entry < ema200
             and not_overextended_close
             and not_late_rebound
             and no_post_spike_chop
-        )
-        bearish_continuation_close = entry < open_px and (
-            entry <= ema20 * 1.001 or valid_ob or fvg_present
-        )
-        if in_pullback_zone and bearish_continuation_close and high_px < swing_high + atr * 0.5:
-            pullback_valid = True
-            zone_dist = abs(entry - ema20) / safe_atr
-            pullback_quality = float(
-                np.clip(
-                    0.58
-                    + (0.20 if valid_ob or fvg_present else 0.05)
-                    + max(0.0, 0.22 - zone_dist * 0.16),
-                    0.0,
-                    1.0,
-                )
-            )
-
-        strong_upper_wick = (
-            upper_wick_ratio >= 0.45
             and entry < open_px
-            and entry < ema200
-            and not_overextended_close
-            and not_late_rebound
-            and no_post_spike_chop
-        )
-        if (strong_upper_wick or liq_sweep) and (
-            valid_ob or fvg_present or high_px >= ema50 - atr * 0.30
+            and (entry <= ema20 * 1.001 or valid_ob or fvg_present)
+            and high_px < swing_high + atr * 0.5
         ):
-            rejection_valid = True
-            rejection_quality = float(
-                np.clip(
-                    0.52
-                    + min(upper_wick_ratio * 0.65, 0.30)
-                    + (0.15 if liq_sweep else 0.0)
-                    + (0.10 if valid_ob or fvg_present else 0.0),
-                    0.0,
-                    1.0,
-                )
-            )
+            pullback_valid = True
+            pullback_quality = float(np.clip(0.58 + (0.20 if valid_ob or fvg_present else 0.05) + max(0.0, 0.22 - (abs(entry - ema20) / safe_atr) * 0.16), 0.0, 1.0))
 
-        if ob_anchor_price is not None and abs(ob_anchor_price - entry) <= atr * 1.8:
-            invalidation_price = max(high_px, ob_anchor_price)
-        else:
-            invalidation_price = min(high_px, swing_high) if high_px > swing_high + atr * 0.7 else high_px
+        strong_upper_wick = upper_wick_ratio >= 0.45 and entry < open_px and entry < ema200 and not_overextended_close and not_late_rebound and no_post_spike_chop
+        if (strong_upper_wick or liq_sweep) and (valid_ob or fvg_present or high_px >= ema50 - atr * 0.30):
+            rejection_valid = True
+            rejection_quality = float(np.clip(0.52 + min(upper_wick_ratio * 0.65, 0.30) + (0.15 if liq_sweep else 0.0) + (0.10 if valid_ob or fvg_present else 0.0), 0.0, 1.0))
+
+        invalidation_price = max(high_px, ob_anchor_price) if (ob_anchor_price is not None and abs(ob_anchor_price - entry) <= atr * 1.8) else high_px
 
     struct_shift_pts = 0.30 if (bos and choch) else (0.26 if (bos or choch) else 0.0)
-    sweep_pts = 0.25 if liq_sweep else 0.0
-    ob_pts = 0.25 if valid_ob else 0.0
-    fvg_pts = 0.20 if fvg_present else 0.0
-
-    smc_score = float(np.clip(struct_shift_pts + sweep_pts + ob_pts + fvg_pts, 0.0, 1.0))
+    smc_score = float(np.clip(struct_shift_pts + (0.25 if liq_sweep else 0.0) + (0.25 if valid_ob else 0.0) + (0.20 if fvg_present else 0.0), 0.0, 1.0))
 
     if pullback_valid and rejection_valid:
-        pattern_mode = "TREND_PULLBACK_REJECTION"
-        pattern_score = max(pullback_quality, rejection_quality)
+        pattern_mode, pattern_score = "TREND_PULLBACK_REJECTION", max(pullback_quality, rejection_quality)
     elif rejection_valid:
-        pattern_mode = "TREND_REJECTION"
-        pattern_score = rejection_quality
+        pattern_mode, pattern_score = "TREND_REJECTION", rejection_quality
     elif pullback_valid:
-        pattern_mode = "TREND_PULLBACK"
-        pattern_score = pullback_quality
+        pattern_mode, pattern_score = "TREND_PULLBACK", pullback_quality
     else:
-        pattern_mode = ""
-        pattern_score = 0.0
+        pattern_mode, pattern_score = "", 0.0
 
     confirmations = [
         name
@@ -629,12 +621,6 @@ def detect_smc_and_pullback_rejection(
         "pullback_valid": pullback_valid,
         "rejection_valid": rejection_valid,
         "smc_score": smc_score,
-        "bos": bos,
-        "choch": choch,
-        "liq_sweep": liq_sweep,
-        "valid_ob": valid_ob,
-        "fvg_present": fvg_present,
-        "ob_anchor_price": ob_anchor_price,
         "invalidation_price": invalidation_price,
         "body_ratio": body_ratio,
         "confirmations": confirmations,
@@ -649,72 +635,28 @@ def detect_smc_and_pullback_rejection(
     }
 
 
-def _draw_trendline(
-    ax: plt.Axes, highs: np.ndarray, lows: np.ndarray, closes: np.ndarray, is_long: bool
-) -> None:
+def _draw_trendline(ax: plt.Axes, highs: np.ndarray, lows: np.ndarray, closes: np.ndarray, is_long: bool) -> None:
     n_bars = len(closes)
     if n_bars < 8:
         return
-
     series = lows if is_long else highs
-    pivots: list[tuple[int, float]] = []
-    for i in range(2, n_bars - 2):
-        window = series[i - 2 : i + 3]
-        if is_long and series[i] == np.min(window):
-            pivots.append((i, float(series[i])))
-        elif not is_long and series[i] == np.max(window):
-            pivots.append((i, float(series[i])))
-
-    if len(pivots) >= 2:
+    pivots = [
+        (i, float(series[i]))
+        for i in range(2, n_bars - 2)
+        if series[i] == (np.min(series[i - 2 : i + 3]) if is_long else np.max(series[i - 2 : i + 3]))
+    ]
+    if len(pivots) >= 2 and pivots[-1][0] > pivots[0][0]:
         (x1, y1), (x2, y2) = pivots[0], pivots[-1]
-        if x2 > x1:
-            slope = (y2 - y1) / (x2 - x1)
-            x_end = n_bars - 0.5
-            y_end = y2 + slope * (x_end - x2)
-            ax.plot(
-                [x1, x_end],
-                [y1, y_end],
-                color="#38bdf8" if is_long else "#fb7185",
-                linestyle="--",
-                linewidth=1.5,
-                alpha=0.92,
-                zorder=4,
-            )
-            ax.text(
-                float(np.clip(x1 + 0.3, 0.5, max(0.5, n_bars - 12.0))),
-                y1,
-                " TRENDLINE",
-                color="#7dd3fc" if is_long else "#fda4af",
-                fontsize=7.5,
-                fontweight="bold",
-                va="top" if is_long else "bottom",
-                clip_on=True,
-                zorder=6,
-            )
-            return
-
-    x_arr = np.arange(n_bars, dtype=float)
-    slope, intercept = np.polyfit(x_arr, closes, 1)
-    y_fit = slope * x_arr + intercept
-    ax.plot(
-        [0, n_bars - 0.5],
-        [y_fit[0], y_fit[-1]],
-        color="#38bdf8" if is_long else "#fb7185",
-        linestyle="--",
-        linewidth=1.4,
-        alpha=0.85,
-        zorder=4,
-    )
+        slope = (y2 - y1) / (x2 - x1)
+        ax.plot([x1, n_bars - 0.5], [y1, y2 + slope * (n_bars - 0.5 - x2)], color="#38bdf8" if is_long else "#fb7185", linestyle="--", linewidth=1.5, alpha=0.92, zorder=4)
+        ax.text(float(np.clip(x1 + 0.3, 0.5, max(0.5, n_bars - 12.0))), y1, " TRENDLINE", color="#7dd3fc" if is_long else "#fda4af", fontsize=7.5, fontweight="bold", va="top" if is_long else "bottom", clip_on=True, zorder=6)
 
 
-def render_signal_chart(
-    df: pd.DataFrame, cand: dict[str, Any], out_dir: str = "charts"
-) -> str | None:
+def render_signal_chart(df: pd.DataFrame, cand: dict[str, Any], out_dir: str = "charts") -> str | None:
     try:
         Path(out_dir).mkdir(parents=True, exist_ok=True)
         meta = cand.get("_chart_meta", {})
         sig_idx = int(meta.get("idx_pos", len(df) - 1))
-
         end_idx = min(len(df), sig_idx + 2)
         start_idx = max(0, end_idx - 48)
         sub = df.iloc[start_idx:end_idx].copy()
@@ -730,207 +672,76 @@ def render_signal_chart(
         fig.patch.set_facecolor("#0f172a")
         ax.set_facecolor("#0f172a")
 
-        opens = sub["Open"].to_numpy(dtype=float)
-        highs = sub["High"].to_numpy(dtype=float)
-        lows = sub["Low"].to_numpy(dtype=float)
-        closes = sub["Close"].to_numpy(dtype=float)
-
+        opens, highs, lows, closes = sub["Open"].to_numpy(float), sub["High"].to_numpy(float), sub["Low"].to_numpy(float), sub["Close"].to_numpy(float)
         for i in range(n_bars):
-            bull = closes[i] >= opens[i]
-            color = "#22c55e" if bull else "#ef4444"
+            color = "#22c55e" if closes[i] >= opens[i] else "#ef4444"
             ax.plot([i, i], [lows[i], highs[i]], color=color, linewidth=1.1, zorder=3)
-            body_bottom = min(opens[i], closes[i])
-            body_h = max(abs(closes[i] - opens[i]), (highs[i] - lows[i]) * 0.03 + 1e-9)
-            ax.add_patch(
-                Rectangle(
-                    (i - 0.32, body_bottom),
-                    0.64,
-                    body_h,
-                    facecolor=color,
-                    edgecolor=color,
-                    zorder=4,
-                )
-            )
+            ax.add_patch(Rectangle((i - 0.32, min(opens[i], closes[i])), 0.64, max(abs(closes[i] - opens[i]), (highs[i] - lows[i]) * 0.03 + 1e-9), facecolor=color, edgecolor=color, zorder=4))
 
         if "ema20" in sub.columns:
-            ax.plot(x, sub["ema20"].to_numpy(dtype=float), color="#38bdf8", linewidth=1.0, alpha=0.65)
+            ax.plot(x, sub["ema20"].to_numpy(float), color="#38bdf8", linewidth=1.0, alpha=0.65)
         if "ema50" in sub.columns:
-            ax.plot(x, sub["ema50"].to_numpy(dtype=float), color="#f59e0b", linewidth=1.0, alpha=0.65)
-
+            ax.plot(x, sub["ema50"].to_numpy(float), color="#f59e0b", linewidth=1.0, alpha=0.65)
         _draw_trendline(ax, highs, lows, closes, is_long=is_long)
 
-        ob_zone = meta.get("ob_zone")
-        if ob_zone:
-            ob_x0 = max(0, int(ob_zone["start_idx"]) - start_idx)
-            ob_low = float(ob_zone["low"])
-            ob_high = float(ob_zone["high"])
-            ax.add_patch(
-                Rectangle(
-                    (ob_x0, ob_low),
-                    max(1, n_bars - 1 - ob_x0 + 0.6),
-                    max(ob_high - ob_low, 1e-9),
-                    facecolor="#a855f7",
-                    edgecolor="#c084fc",
-                    alpha=0.22,
-                    linestyle="--",
-                    linewidth=1.0,
-                    zorder=2,
-                )
-            )
-            ax.text(
-                float(np.clip(ob_x0 + 0.3, 0.8, max(0.8, n_bars - 16.0))),
-                ob_high,
-                f" OB/OD ({ob_low:.5g}-{ob_high:.5g})",
-                color="#e9d5ff",
-                fontsize=8,
-                fontweight="bold",
-                ha="left",
-                va="bottom",
-                clip_on=True,
-                zorder=6,
-            )
+        if meta.get("ob_zone"):
+            oz = meta["ob_zone"]
+            ox0 = max(0, int(oz["start_idx"]) - start_idx)
+            ax.add_patch(Rectangle((ox0, float(oz["low"])), max(1, n_bars - 1 - ox0 + 0.6), max(float(oz["high"]) - float(oz["low"]), 1e-9), facecolor="#a855f7", edgecolor="#c084fc", alpha=0.22, linestyle="--", linewidth=1.0, zorder=2))
+            ax.text(float(np.clip(ox0 + 0.3, 0.8, max(0.8, n_bars - 16.0))), float(oz["high"]), f" OB/OD ({float(oz['low']):.5g}-{float(oz['high']):.5g})", color="#e9d5ff", fontsize=8, fontweight="bold", va="bottom", clip_on=True, zorder=6)
 
-        fvg_zone = meta.get("fvg_zone")
-        if fvg_zone:
-            fvg_x0 = max(0, int(fvg_zone["start_idx"]) - start_idx)
-            fvg_low = float(fvg_zone["low"])
-            fvg_high = float(fvg_zone["high"])
-            ax.add_patch(
-                Rectangle(
-                    (fvg_x0, fvg_low),
-                    max(1, n_bars - 1 - fvg_x0 + 0.6),
-                    max(fvg_high - fvg_low, 1e-9),
-                    facecolor="#06b6d4",
-                    edgecolor="#22d3ee",
-                    alpha=0.18,
-                    linestyle=":",
-                    linewidth=1.0,
-                    zorder=2,
-                )
-            )
-            ax.text(
-                float(np.clip(fvg_x0 + 0.3, 0.8, max(0.8, n_bars - 12.0))),
-                fvg_low,
-                " VALID FVG",
-                color="#67e8f9",
-                fontsize=8,
-                fontweight="bold",
-                ha="left",
-                va="top",
-                clip_on=True,
-                zorder=6,
-            )
-
-        bos_lvl = meta.get("bos_level")
-        if bos_lvl is not None:
-            line_x0 = max(0, sig_rel_x - 16)
-            ax.plot([line_x0, n_bars - 0.5], [float(bos_lvl), float(bos_lvl)], color="#f472b6", linestyle="-.", linewidth=1.2, zorder=5)
-            ax.text(float(np.clip(line_x0 + 0.3, 0.8, max(0.8, n_bars - 14.0))), float(bos_lvl), f" BOS ({float(bos_lvl):.5g})", color="#f9a8d4", fontsize=8, fontweight="bold", ha="left", va="bottom", clip_on=True, zorder=6)
-
-        choch_lvl = meta.get("choch_level")
-        if choch_lvl is not None:
-            line_x0 = max(0, sig_rel_x - 20)
-            ax.plot([line_x0, n_bars - 0.5], [float(choch_lvl), float(choch_lvl)], color="#c084fc", linestyle=":", linewidth=1.3, zorder=5)
-            ax.text(float(np.clip(line_x0 + 0.3, 0.8, max(0.8, n_bars - 15.0))), float(choch_lvl), f" CHOCH ({float(choch_lvl):.5g})", color="#d8b4fe", fontsize=8, fontweight="bold", ha="left", va="top", clip_on=True, zorder=6)
-
-        sweep_pt = meta.get("sweep_point")
-        if sweep_pt:
-            sw_x = max(0, min(n_bars - 1, int(sweep_pt["idx"]) - start_idx))
-            sw_px = float(sweep_pt["price"])
-            ax.scatter([sw_x], [sw_px], color="#facc15", s=75, marker="v" if not is_long else "^", zorder=6)
-            ax.annotate("VALID LIQ SWEEP", xy=(sw_x, sw_px), xytext=(sw_x, sw_px), color="#fde047", fontsize=8, fontweight="bold", ha="center", va="top" if is_long else "bottom", clip_on=True)
+        if meta.get("fvg_zone"):
+            fz = meta["fvg_zone"]
+            fx0 = max(0, int(fz["start_idx"]) - start_idx)
+            ax.add_patch(Rectangle((fx0, float(fz["low"])), max(1, n_bars - 1 - fx0 + 0.6), max(float(fz["high"]) - float(fz["low"]), 1e-9), facecolor="#06b6d4", edgecolor="#22d3ee", alpha=0.18, linestyle=":", linewidth=1.0, zorder=2))
 
         poc = float(cand["poc"])
+        entry, sl, tp = float(cand["entry"]), float(cand["stop_loss"]), float(cand["take_profit"])
         ax.axhline(poc, color="#fb923c", linestyle=":", linewidth=1.25, alpha=0.9, zorder=3)
-        ax.text(0.2, poc, f" VP POC: {poc:.5g}", color="#fdba74", fontsize=8, fontweight="bold", ha="left", va="bottom", clip_on=True, zorder=6)
-
-        entry = float(cand["entry"])
-        sl = float(cand["stop_loss"])
-        tp = float(cand["take_profit"])
-
         ax.axhline(entry, color="#e2e8f0", linestyle="-", linewidth=1.3, zorder=5)
         ax.axhline(sl, color="#f43f5e", linestyle="--", linewidth=1.3, zorder=5)
         ax.axhline(tp, color="#10b981", linestyle="--", linewidth=1.3, zorder=5)
-
         ax.scatter([sig_rel_x], [entry], color="#22c55e" if is_long else "#ef4444", edgecolor="#ffffff", linewidth=0.8, s=95, marker="^" if is_long else "v", zorder=7)
 
-        conf_text = cand.get("confirmations", "").replace(",", "+") or "CONFIRMED"
-        ax.text(
-            max(0.5, sig_rel_x - 0.6),
-            entry,
-            f"ENTRY CONF: {conf_text} ",
-            color="#f8fafc",
-            fontsize=7.5,
-            fontweight="bold",
-            ha="right",
-            va="bottom" if is_long else "top",
-            bbox=dict(boxstyle="round,pad=0.25", facecolor="#1e293b", edgecolor="#38bdf8", alpha=0.9),
-            clip_on=True,
-            zorder=8,
-        )
-
         right_x = n_bars - 0.3
-        ax.text(right_x, entry, f" ENTRY {entry:.5g}", color="#f8fafc", fontsize=8.5, fontweight="bold", ha="left", va="center", clip_on=True)
-        ax.text(right_x, sl, f" SL {sl:.5g}", color="#fda4af", fontsize=8.5, fontweight="bold", ha="left", va="center", clip_on=True)
-        ax.text(right_x, tp, f" TP {tp:.5g}", color="#6ee7b7", fontsize=8.5, fontweight="bold", ha="left", va="center", clip_on=True)
+        ax.text(right_x, entry, f" ENTRY {entry:.5g}", color="#f8fafc", fontsize=8.5, fontweight="bold", va="center", clip_on=True)
+        ax.text(right_x, sl, f" SL {sl:.5g}", color="#fda4af", fontsize=8.5, fontweight="bold", va="center", clip_on=True)
+        ax.text(right_x, tp, f" TP {tp:.5g}", color="#6ee7b7", fontsize=8.5, fontweight="bold", va="center", clip_on=True)
 
         tick_step = max(1, n_bars // 8)
-        tick_positions = list(range(0, n_bars, tick_step))
-        tick_labels = [to_utc_datetime(sub.index[idx]).strftime("%m-%d %H:%M") for idx in tick_positions]
-        ax.set_xticks(tick_positions)
-        ax.set_xticklabels(tick_labels, color="#94a3b8", fontsize=8)
-        ax.tick_params(axis="y", colors="#94a3b8", labelsize=8)
+        tick_pos = list(range(0, n_bars, tick_step))
+        ax.set_xticks(tick_pos)
+        ax.set_xticklabels([to_utc_datetime(sub.index[i]).strftime("%m-%d %H:%M") for i in tick_pos], color="#94a3b8", fontsize=8)
         ax.set_xlim(-1.4, n_bars + 6.2)
-
-        all_levels = [lows.min(), highs.max(), entry, sl, tp, poc]
-        y_min, y_max = min(all_levels), max(all_levels)
-        pad = max((y_max - y_min) * 0.09, 1e-6)
-        ax.set_ylim(y_min - pad, y_max + pad)
-
-        ax.grid(True, color="#1e293b", linestyle="-", linewidth=0.6, alpha=0.8)
-        for spine in ax.spines.values():
-            spine.set_color("#334155")
-
-        grade = cand.get("rating_grade", "N/A")
-        title = (
-            f"{cand['symbol']} {cand['direction']} | {cand['setup']} | "
-            f"Win {cand['win_prob_pct']:.1f}% | NetR {cand['est_net_r']:+.2f}R | "
-            f"Score {cand['conviction_score']} | Grade {grade} ({cand['session']})"
+        all_lvls = [lows.min(), highs.max(), entry, sl, tp, poc]
+        pad = max((max(all_lvls) - min(all_lvls)) * 0.09, 1e-6)
+        ax.set_ylim(min(all_lvls) - pad, max(all_lvls) + pad)
+        ax.set_title(
+            f"{cand['symbol']} {cand['direction']} | {cand['regime']} | 4H:{cand['mtf_4h_bias']} | {cand['pd_zone']} | "
+            f"Win {cand['win_prob_pct']:.1f}% | NetR {cand['est_net_r']:+.2f}R | Score {cand['conviction_score']} | Grade {cand.get('rating_grade', 'C')}",
+            color="#f8fafc", fontsize=9.5, fontweight="bold", pad=10,
         )
-        ax.set_title(title, color="#f8fafc", fontsize=10, fontweight="bold", pad=10)
-
-        safe_sym = cand["symbol"].replace("/", "_")
-        out_path = Path(out_dir) / f"{safe_sym}_{cand['signal_id']}.png"
+        out_path = Path(out_dir) / f"{cand['symbol'].replace('/', '_')}_{cand['signal_id']}.png"
         plt.tight_layout()
         fig.savefig(out_path, facecolor=fig.get_facecolor(), bbox_inches="tight")
         plt.close(fig)
         return str(out_path)
     except Exception as exc:
-        log(f"[CHART_WARN] Could not render chart for {cand.get('symbol')}: {exc}")
+        log(f"[CHART_WARN] {cand.get('symbol')}: {exc}")
         return None
 
 
 def _passes_pre_alert_sanity(cand: dict[str, Any], atr: float) -> bool:
-    entry = float(cand["entry"])
-    sl = float(cand["stop_loss"])
-    tp = float(cand["take_profit"])
-    direction = cand["direction"]
+    entry, sl, tp = float(cand["entry"]), float(cand["stop_loss"]), float(cand["take_profit"])
     min_gap = max(atr * 0.15, 1e-6)
-
-    if direction == "LONG":
-        return sl < entry - min_gap and tp > entry + min_gap
-    return sl > entry + min_gap and tp < entry - min_gap
+    return (sl < entry - min_gap and tp > entry + min_gap) if cand["direction"] == "LONG" else (sl > entry + min_gap and tp < entry - min_gap)
 
 
 def load_ledger(ledger_path: str) -> pd.DataFrame:
     path = Path(ledger_path)
     if not path.exists():
         return pd.DataFrame(columns=LEDGER_COLUMNS)
-    try:
-        df = pd.read_csv(path)
-    except Exception as exc:
-        log(f"[LEDGER_WARN] Could not read {ledger_path}: {exc}")
-        return pd.DataFrame(columns=LEDGER_COLUMNS)
+    df = pd.read_csv(path)
     for col in LEDGER_COLUMNS:
         if col not in df.columns:
             df[col] = np.nan
@@ -942,162 +753,85 @@ def save_ledger(ledger_path: str, df: pd.DataFrame) -> None:
     df[LEDGER_COLUMNS].to_csv(ledger_path, index=False)
 
 
-def resolve_open_alerts(
-    ledger_df: pd.DataFrame,
-    symbol_dfs: dict[str, pd.DataFrame],
-    now_utc: datetime,
-    max_hold_bars: int = 24,
-) -> tuple[pd.DataFrame, int]:
-    """Evaluate unresolved alerts against subsequent 1H bars (conservative SL-first on ties)."""
+def resolve_open_alerts(ledger_df: pd.DataFrame, symbol_dfs: dict[str, pd.DataFrame], now_utc: datetime, max_hold_bars: int = 24) -> tuple[pd.DataFrame, int]:
     if ledger_df.empty:
         return ledger_df, 0
-
     df = ledger_df.copy()
     resolved_count = 0
-
     for idx, row in df.iterrows():
-        outcome = str(row.get("outcome", "PENDING") or "PENDING").strip().upper()
-        if outcome != "PENDING":
+        if str(row.get("outcome", "PENDING")).strip().upper() != "PENDING":
             continue
-
-        symbol = str(row.get("symbol", "")).strip()
-        sym_df = symbol_dfs.get(symbol)
+        sym_df = symbol_dfs.get(str(row.get("symbol", "")).strip())
         if sym_df is None or sym_df.empty:
             continue
-
-        try:
-            created_dt = to_utc_datetime(row.get("bar_timestamp") or row.get("created_at"))
-        except Exception:
-            continue
-
-        entry = float(row["entry"])
-        sl = float(row["stop_loss"])
-        tp = float(row["take_profit"])
+        created_dt = to_utc_datetime(row.get("bar_timestamp") or row.get("created_at"))
+        entry = float(row["fill_price"]) if pd.notna(row.get("fill_price")) and float(row["fill_price"]) > 0 else float(row["entry"])
+        sl, tp = float(row["stop_loss"]), float(row["take_profit"])
         direction = str(row["direction"]).strip().upper()
         sl_dist = max(abs(entry - sl), 1e-12)
-
         sub_bars = sym_df[sym_df.index > created_dt]
         if sub_bars.empty:
             continue
-
         bars_seen = 0
-        hit_outcome: str | None = None
-        realized_r: float | None = None
-        exit_reason: str | None = None
-
         for _, bar in sub_bars.iterrows():
             bars_seen += 1
-            hi = float(bar["High"])
-            lo = float(bar["Low"])
-            cl = float(bar["Close"])
-
-            if direction == "LONG":
-                sl_hit = lo <= sl
-                tp_hit = hi >= tp
-                if sl_hit and tp_hit:
-                    hit_outcome = "LOSS"
-                    realized_r = -1.0
-                    exit_reason = "SL_AND_TP_SAME_BAR_CONSERVATIVE"
-                    break
-                if sl_hit:
-                    hit_outcome = "LOSS"
-                    realized_r = -1.0
-                    exit_reason = "SL_HIT"
-                    break
-                if tp_hit:
-                    hit_outcome = "WIN"
-                    realized_r = round((tp - entry) / sl_dist, 3)
-                    exit_reason = "TP_HIT"
-                    break
-                if bars_seen >= max_hold_bars:
-                    hit_outcome = "EXPIRED"
-                    realized_r = round((cl - entry) / sl_dist, 3)
-                    exit_reason = f"TIMEOUT_{max_hold_bars}B"
-                    break
-            else:
-                sl_hit = hi >= sl
-                tp_hit = lo <= tp
-                if sl_hit and tp_hit:
-                    hit_outcome = "LOSS"
-                    realized_r = -1.0
-                    exit_reason = "SL_AND_TP_SAME_BAR_CONSERVATIVE"
-                    break
-                if sl_hit:
-                    hit_outcome = "LOSS"
-                    realized_r = -1.0
-                    exit_reason = "SL_HIT"
-                    break
-                if tp_hit:
-                    hit_outcome = "WIN"
-                    realized_r = round((entry - tp) / sl_dist, 3)
-                    exit_reason = "TP_HIT"
-                    break
-                if bars_seen >= max_hold_bars:
-                    hit_outcome = "EXPIRED"
-                    realized_r = round((entry - cl) / sl_dist, 3)
-                    exit_reason = f"TIMEOUT_{max_hold_bars}B"
-                    break
-
-        if hit_outcome is not None:
-            df.at[idx, "outcome"] = hit_outcome
-            df.at[idx, "realized_r"] = realized_r
-            df.at[idx, "exit_reason"] = exit_reason
-            df.at[idx, "bars_held"] = bars_seen
-            df.at[idx, "resolved_at"] = now_utc.isoformat()
-            resolved_count += 1
-
+            hi, lo, cl = float(bar["High"]), float(bar["Low"]), float(bar["Close"])
+            sl_hit = (lo <= sl) if direction == "LONG" else (hi >= sl)
+            tp_hit = (hi >= tp) if direction == "LONG" else (lo <= tp)
+            if sl_hit and tp_hit:
+                df.loc[idx, ["outcome", "realized_r", "exit_reason", "bars_held", "resolved_at"]] = ["LOSS", -1.0, "SL_TP_TIE_CONSERVATIVE", bars_seen, now_utc.isoformat()]
+                resolved_count += 1
+                break
+            if sl_hit:
+                df.loc[idx, ["outcome", "realized_r", "exit_reason", "bars_held", "resolved_at"]] = ["LOSS", -1.0, "SL_HIT", bars_seen, now_utc.isoformat()]
+                resolved_count += 1
+                break
+            if tp_hit:
+                rr = round((tp - entry) / sl_dist if direction == "LONG" else (entry - tp) / sl_dist, 3)
+                df.loc[idx, ["outcome", "realized_r", "exit_reason", "bars_held", "resolved_at"]] = ["WIN", rr, "TP_HIT", bars_seen, now_utc.isoformat()]
+                resolved_count += 1
+                break
+            if bars_seen >= max_hold_bars:
+                rr = round((cl - entry) / sl_dist if direction == "LONG" else (entry - cl) / sl_dist, 3)
+                df.loc[idx, ["outcome", "realized_r", "exit_reason", "bars_held", "resolved_at"]] = ["EXPIRED", rr, f"TIMEOUT_{max_hold_bars}B", bars_seen, now_utc.isoformat()]
+                resolved_count += 1
+                break
     return df, resolved_count
 
 
 def _grade_from_rating(rating: float) -> str:
-    if rating >= 85.0:
-        return "A+"
-    if rating >= 75.0:
-        return "A"
-    if rating >= 65.0:
-        return "B"
-    if rating >= 55.0:
-        return "C"
-    return "D"
+    return "A+" if rating >= 85 else ("A" if rating >= 75 else ("B" if rating >= 65 else ("C" if rating >= 55 else "D")))
 
 
 def _bucket_stats(sub: pd.DataFrame) -> dict[str, Any]:
-    closed = sub[sub["outcome"].isin(["WIN", "LOSS", "EXPIRED"])].copy()
-    total_alerts = int(len(sub))
-    wins = int((closed["outcome"] == "WIN").sum())
-    losses = int((closed["outcome"] == "LOSS").sum())
+    closed = sub[sub["outcome"].isin(["WIN", "LOSS", "MANUAL_WIN", "MANUAL_LOSS", "EXPIRED"])].copy()
+    wins = int(closed["outcome"].isin(["WIN", "MANUAL_WIN"]).sum())
+    losses = int(closed["outcome"].isin(["LOSS", "MANUAL_LOSS"]).sum())
     expired = int((closed["outcome"] == "EXPIRED").sum())
     pending = int((sub["outcome"] == "PENDING").sum())
     decisive = wins + losses
 
     r_vals = pd.to_numeric(closed["realized_r"], errors="coerce").dropna()
-    gross_win_r = float(r_vals[r_vals > 0].sum()) if not r_vals.empty else 0.0
-    gross_loss_r = float(abs(r_vals[r_vals < 0].sum())) if not r_vals.empty else 0.0
-    profit_factor = (
-        round(gross_win_r / gross_loss_r, 2)
-        if gross_loss_r > 0
-        else (round(gross_win_r, 2) if gross_win_r > 0 else 1.0)
-    )
+    gross_win = float(r_vals[r_vals > 0].sum()) if not r_vals.empty else 0.0
+    gross_loss = float(abs(r_vals[r_vals < 0].sum())) if not r_vals.empty else 0.0
+    pf = round(gross_win / gross_loss, 2) if gross_loss > 0 else (round(gross_win, 2) if gross_win > 0 else 1.0)
     avg_r = float(r_vals.mean()) if not r_vals.empty else 0.0
     win_rate = (wins / decisive) if decisive > 0 else 0.50
 
-    # Bayesian shrinkage toward 50% win rate & 0.0R expectancy until sample size grows
     prior_n = 8.0
     smoothed_wr = (wins + prior_n * 0.50) / (decisive + prior_n)
     smoothed_avg_r = (float(r_vals.sum()) + prior_n * 0.0) / (len(r_vals) + prior_n)
 
-    rating = float(
-        np.clip(
-            smoothed_wr * 60.0
-            + np.clip((smoothed_avg_r + 0.5) / 1.5, 0.0, 1.0) * 25.0
-            + np.clip(profit_factor / 2.5, 0.0, 1.0) * 15.0,
-            0.0,
-            100.0,
-        )
-    )
+    dec_rows = sub[sub["outcome"].isin(["WIN", "LOSS", "MANUAL_WIN", "MANUAL_LOSS"])]
+    brier = 0.25
+    if not dec_rows.empty and "raw_win_prob_pct" in dec_rows.columns:
+        p = pd.to_numeric(dec_rows["raw_win_prob_pct"], errors="coerce").fillna(55.0) / 100.0
+        y = dec_rows["outcome"].isin(["WIN", "MANUAL_WIN"]).astype(float)
+        brier = round(float(np.mean((p - y) ** 2)), 4)
 
+    rating = float(np.clip(smoothed_wr * 60.0 + np.clip((smoothed_avg_r + 0.5) / 1.5, 0.0, 1.0) * 25.0 + np.clip(pf / 2.5, 0.0, 1.0) * 15.0, 0.0, 100.0))
     return {
-        "total_alerts": total_alerts,
+        "total_alerts": int(len(sub)),
         "pending": pending,
         "wins": wins,
         "losses": losses,
@@ -1105,7 +839,8 @@ def _bucket_stats(sub: pd.DataFrame) -> dict[str, Any]:
         "decisive": decisive,
         "win_rate_pct": round(win_rate * 100.0, 1),
         "avg_realized_r": round(avg_r, 3),
-        "profit_factor": profit_factor,
+        "profit_factor": pf,
+        "brier_score": brier,
         "smoothed_win_rate": round(smoothed_wr, 4),
         "smoothed_avg_r": round(smoothed_avg_r, 4),
         "rating_score": round(rating, 1),
@@ -1115,294 +850,206 @@ def _bucket_stats(sub: pd.DataFrame) -> dict[str, Any]:
 
 def compute_self_rating(ledger_df: pd.DataFrame) -> dict[str, Any]:
     overall = _bucket_stats(ledger_df if not ledger_df.empty else pd.DataFrame(columns=LEDGER_COLUMNS))
-
-    by_session: dict[str, Any] = {}
-    by_symbol: dict[str, Any] = {}
-    by_setup: dict[str, Any] = {}
-
+    by_session, by_symbol, by_setup = {}, {}, {}
     if not ledger_df.empty:
-        for sess, g in ledger_df.groupby("session", dropna=True):
-            by_session[str(sess)] = _bucket_stats(g)
-        for sym, g in ledger_df.groupby("symbol", dropna=True):
-            by_symbol[str(sym)] = _bucket_stats(g)
-        for mode, g in ledger_df.groupby("pattern_mode", dropna=True):
-            by_setup[str(mode)] = _bucket_stats(g)
+        for k, g in ledger_df.groupby("session", dropna=True):
+            by_session[str(k)] = _bucket_stats(g)
+        for k, g in ledger_df.groupby("symbol", dropna=True):
+            by_symbol[str(k)] = _bucket_stats(g)
+        for k, g in ledger_df.groupby("pattern_mode", dropna=True):
+            by_setup[str(k)] = _bucket_stats(g)
 
-    # Recent streak check (last 5 decisive outcomes)
     recent_streak = "NEUTRAL"
-    streak_delta_win_pct = 0.0
+    streak_delta = 0.0
+    drift_flag = "OK"
     if not ledger_df.empty:
-        dec = ledger_df[ledger_df["outcome"].isin(["WIN", "LOSS"])].tail(5)
+        dec = ledger_df[ledger_df["outcome"].isin(["WIN", "LOSS", "MANUAL_WIN", "MANUAL_LOSS"])]
         if len(dec) >= 3:
-            last_3 = list(dec["outcome"].tail(3))
-            if all(o == "LOSS" for o in last_3):
-                recent_streak = "COLD_3L"
-                streak_delta_win_pct = -3.5
-            elif all(o == "WIN" for o in last_3):
-                recent_streak = "HOT_3W"
-                streak_delta_win_pct = +2.0
+            last3 = [ "WIN" if x in {"WIN", "MANUAL_WIN"} else "LOSS" for x in dec["outcome"].tail(3) ]
+            if all(o == "LOSS" for o in last3):
+                recent_streak, streak_delta = "COLD_3L", -3.5
+            elif all(o == "WIN" for o in last3):
+                recent_streak, streak_delta = "HOT_3W", 2.0
+        if len(dec) >= 10:
+            last10_wr = sum(1 for x in dec["outcome"].tail(10) if x in {"WIN", "MANUAL_WIN"}) / 10.0
+            if last10_wr < 0.40:
+                drift_flag = "NEGATIVE_DRIFT"
+                streak_delta -= 2.5
 
     return {
         "updated_at": datetime.now(timezone.utc).isoformat(),
         "overall": overall,
         "recent_streak": recent_streak,
-        "streak_delta_win_pct": streak_delta_win_pct,
+        "drift_flag": drift_flag,
+        "streak_delta_win_pct": round(streak_delta, 2),
         "by_session": by_session,
         "by_symbol": by_symbol,
         "by_setup": by_setup,
     }
 
 
-def apply_feedback_calibration(
-    cand: dict[str, Any],
-    rating_report: dict[str, Any],
-    base_min_conviction: float,
-) -> tuple[dict[str, Any], float]:
-    """Adjust candidate probability, conviction, and effective min-conviction floor from prior alert outcomes."""
+def apply_feedback_calibration(cand: dict[str, Any], rating_report: dict[str, Any], base_min_conviction: float) -> tuple[dict[str, Any], float]:
     out = dict(cand)
-    sess_stats = rating_report["by_session"].get(str(cand["session"]))
-    sym_stats = rating_report["by_symbol"].get(str(cand["symbol"]))
-    setup_stats = rating_report["by_setup"].get(str(cand["pattern_mode"]))
-
-    deltas_win: list[float] = []
-    deltas_conv: list[float] = []
+    deltas_win, deltas_conv = [], []
     floor_adj = 0.0
-
-    for stats, weight in [(sess_stats, 0.50), (sym_stats, 0.30), (setup_stats, 0.20)]:
+    for stats, weight in [
+        (rating_report["by_session"].get(str(cand["session"])), 0.50),
+        (rating_report["by_symbol"].get(str(cand["symbol"])), 0.30),
+        (rating_report["by_setup"].get(str(cand["pattern_mode"])), 0.20),
+    ]:
         if not stats or stats["decisive"] < 2:
             continue
-        wr_edge = (stats["smoothed_win_rate"] - 0.52) * 18.0 * weight
-        r_edge = np.clip(stats["smoothed_avg_r"], -0.8, 1.2) * 6.0 * weight
-        deltas_win.append(float(wr_edge + r_edge))
+        deltas_win.append(float((stats["smoothed_win_rate"] - 0.52) * 18.0 * weight + np.clip(stats["smoothed_avg_r"], -0.8, 1.2) * 6.0 * weight))
         deltas_conv.append(float((stats["rating_score"] - 60.0) * 0.22 * weight))
         if stats["decisive"] >= 4 and stats["rating_score"] < 48.0:
             floor_adj += 4.0 * weight
         elif stats["decisive"] >= 4 and stats["rating_score"] >= 75.0:
             floor_adj -= 2.0 * weight
 
-    streak_win_adj = float(rating_report.get("streak_delta_win_pct", 0.0))
-    total_win_adj = float(np.clip(sum(deltas_win) + streak_win_adj, -8.0, 6.0))
-    total_conv_adj = float(np.clip(sum(deltas_conv) + streak_win_adj * 1.4, -10.0, 8.0))
-
-    out["win_prob_pct"] = round(
-        float(np.clip(float(out["win_prob_pct"]) + total_win_adj, 45.0, 86.0)), 1
-    )
-    out["conviction_score"] = round(
-        float(np.clip(float(out["conviction_score"]) + total_conv_adj, 0.0, 99.9)), 1
-    )
-
+    streak_adj = float(rating_report.get("streak_delta_win_pct", 0.0))
+    win_adj = float(np.clip(sum(deltas_win) + streak_adj, -8.0, 6.0))
+    conv_adj = float(np.clip(sum(deltas_conv) + streak_adj * 1.4, -10.0, 8.0))
+    out["raw_win_prob_pct"] = out["win_prob_pct"]
+    out["win_prob_pct"] = round(float(np.clip(float(out["win_prob_pct"]) + win_adj, 45.0, 86.0)), 1)
+    out["conviction_score"] = round(float(np.clip(float(out["conviction_score"]) + conv_adj, 0.0, 99.9)), 1)
     overall = rating_report.get("overall", {})
     out["rating_score"] = overall.get("rating_score", 50.0)
     out["rating_grade"] = overall.get("grade", "C")
-    out["feedback_win_adj"] = round(total_win_adj, 2)
-    out["feedback_conv_adj"] = round(total_conv_adj, 2)
-
-    effective_min_conv = float(np.clip(base_min_conviction + floor_adj, 55.0, 82.0))
-    return out, effective_min_conv
+    out["feedback_win_adj"] = round(win_adj, 2)
+    return out, float(np.clip(base_min_conviction + floor_adj, 55.0, 82.0))
 
 
-def evaluate_bar(
-    idx_pos: int,
-    symbol: str,
-    group: str,
-    df: pd.DataFrame,
-    context_dfs: dict[str, pd.DataFrame],
-    spread_bps: float,
-    slippage_bps: float,
-    carry_drag_pct: float,
-    active_sessions_only: bool,
-    now_utc: datetime,
-    min_vol_ratio: float = 0.85,
-    hold_hours: int = 12,
-    sl_atr: float = 1.4,
-    tp_atr: float = 2.8,
-) -> dict[str, Any] | None:
+def check_currency_exposure(cand: dict[str, Any], ledger_df: pd.DataFrame, selected: list[dict[str, Any]], max_exposure: int) -> bool:
+    ccys = symbol_currencies(str(cand["symbol"]))
+    counts = {c: 0 for c in ccys}
+    if not ledger_df.empty:
+        pending = ledger_df[ledger_df["outcome"] == "PENDING"]
+        for _, r in pending.iterrows():
+            for c in symbol_currencies(str(r.get("symbol", ""))):
+                if c in counts:
+                    counts[c] += 1
+    for s in selected:
+        for c in symbol_currencies(str(s.get("symbol", ""))):
+            if c in counts:
+                counts[c] += 1
+    return all(v < max_exposure for v in counts.values())
+
+
+def evaluate_bar(idx_pos: int, symbol: str, group: str, df: pd.DataFrame, context_dfs: dict[str, pd.DataFrame], spread_bps: float, slippage_bps: float, carry_drag_pct: float, active_sessions_only: bool, now_utc: datetime, news_events: list[dict[str, Any]], news_window_min: int, min_vol_ratio: float = 0.85, hold_hours: int = 12) -> dict[str, Any] | None:
     if idx_pos < 25:
         return None
-
     row = df.iloc[idx_pos]
-
     entry = float(row["Close"])
-    ema20 = float(row["ema20"])
-    ema50 = float(row["ema50"])
-    ema200 = float(row["ema200"])
+    ema20, ema50, ema200 = float(row["ema20"]), float(row["ema50"]), float(row["ema200"])
     ema50_slope = float(row["ema50_slope"]) if pd.notna(row["ema50_slope"]) else 0.0
     mom4 = float(row["mom_4"]) if pd.notna(row["mom_4"]) else 0.0
     atr = float(row["atr"])
     vol_ratio = float(row["vol_ratio"]) if pd.notna(row["vol_ratio"]) else 0.0
-    part_ratio = (
-        float(row["participation_ratio"]) if pd.notna(row["participation_ratio"]) else 1.0
-    )
-
+    part_ratio = float(row["participation_ratio"]) if pd.notna(row["participation_ratio"]) else 1.0
     if np.isnan(atr) or atr <= 0 or np.isnan(ema200) or vol_ratio < min_vol_ratio:
         return None
 
     dt_utc = to_utc_datetime(df.index[idx_pos])
-    session_name, session_score, is_active_session = classify_session(dt_utc)
+    blocked, news_reason = is_news_blackout(symbol, dt_utc, news_events, news_window_min)
+    if blocked:
+        log(f"[NEWS_SKIP] {symbol} at {dt_utc.isoformat()} ({news_reason})")
+        return None
 
+    session_name, session_score, is_active_session = classify_session(dt_utc)
     if active_sessions_only and not is_active_session:
         return None
 
-    bull_trend = (
-        entry > ema200
-        and ema20 >= ema50 * 0.998
-        and ema50 >= ema200 * 0.997
-        and ema50_slope >= -atr * 0.02
-        and mom4 > -0.002
-    )
-    bear_trend = (
-        entry < ema200
-        and ema20 <= ema50 * 1.002
-        and ema50 <= ema200 * 1.003
-        and ema50_slope <= atr * 0.02
-        and mom4 < 0.002
-    )
+    bias_4h = compute_4h_bias(df, dt_utc)
+    pd_zone, pd_pos = compute_premium_discount(df, idx_pos, entry)
+    regime, sl_atr, tp_atr = classify_regime(df, idx_pos)
 
-    bull_setup = (
-        detect_smc_and_pullback_rejection(df, idx_pos, "LONG", atr, entry)
-        if bull_trend
-        else None
-    )
-    bear_setup = (
-        detect_smc_and_pullback_rejection(df, idx_pos, "SHORT", atr, entry)
-        if bear_trend
-        else None
-    )
+    bull_trend = entry > ema200 and ema20 >= ema50 * 0.998 and ema50 >= ema200 * 0.997 and ema50_slope >= -atr * 0.02 and mom4 > -0.002
+    bear_trend = entry < ema200 and ema20 <= ema50 * 1.002 and ema50 <= ema200 * 1.003 and ema50_slope <= atr * 0.02 and mom4 < 0.002
 
-    direction = None
-    setup_data = None
-    if (
-        bull_setup
-        and (bull_setup["pullback_valid"] or bull_setup["rejection_valid"])
-        and len(bull_setup["confirmations"]) >= 2
-    ):
-        direction = "LONG"
-        setup_data = bull_setup
-    elif (
-        bear_setup
-        and (bear_setup["pullback_valid"] or bear_setup["rejection_valid"])
-        and len(bear_setup["confirmations"]) >= 2
-    ):
-        direction = "SHORT"
-        setup_data = bear_setup
+    bull_setup = detect_smc_and_pullback_rejection(df, idx_pos, "LONG", atr, entry) if bull_trend else None
+    bear_setup = detect_smc_and_pullback_rejection(df, idx_pos, "SHORT", atr, entry) if bear_trend else None
 
+    direction, setup_data = None, None
+    if bull_setup and (bull_setup["pullback_valid"] or bull_setup["rejection_valid"]) and len(bull_setup["confirmations"]) >= 2:
+        direction, setup_data = "LONG", bull_setup
+    elif bear_setup and (bear_setup["pullback_valid"] or bear_setup["rejection_valid"]) and len(bear_setup["confirmations"]) >= 2:
+        direction, setup_data = "SHORT", bear_setup
     if direction is None or setup_data is None:
         return None
 
+    # Soft MTF & P/D alignment bonus/penalty
+    mtf_bonus = 0.08 if ((direction == "LONG" and bias_4h == "BULLISH") or (direction == "SHORT" and bias_4h == "BEARISH")) else (-0.08 if bias_4h != "NEUTRAL" else 0.0)
+    pd_bonus = 0.06 if ((direction == "LONG" and pd_zone == "DISCOUNT") or (direction == "SHORT" and pd_zone == "PREMIUM")) else (-0.05 if ((direction == "LONG" and pd_zone == "PREMIUM") or (direction == "SHORT" and pd_zone == "DISCOUNT")) else 0.0)
+
     win_slice = df.iloc[max(idx_pos - 72, 0) : idx_pos + 1]
     vp = compute_volume_profile_metrics(
-        closes=win_slice["Close"].to_numpy(dtype=float),
-        highs=win_slice["High"].to_numpy(dtype=float),
-        lows=win_slice["Low"].to_numpy(dtype=float),
-        volumes=pd.to_numeric(win_slice.get("Volume", 0.0), errors="coerce")
-        .fillna(0.0)
-        .to_numpy(dtype=float),
-        current_price=entry,
-        atr=atr,
+        win_slice["Close"].to_numpy(float), win_slice["High"].to_numpy(float), win_slice["Low"].to_numpy(float),
+        pd.to_numeric(win_slice.get("Volume", 0.0), errors="coerce").fillna(0.0).to_numpy(float), entry, atr,
     )
 
     inv_px = setup_data["invalidation_price"]
-    if inv_px is not None:
-        raw_dist = (
-            abs(entry - inv_px) + atr * 0.30
-            if direction == "LONG"
-            else abs(inv_px - entry) + atr * 0.30
-        )
-        sl_dist = float(np.clip(raw_dist, atr * 0.90, atr * (sl_atr * 1.15)))
-    else:
-        sl_dist = atr * sl_atr
-
+    sl_dist = float(np.clip(abs(entry - inv_px) + atr * 0.30, atr * 0.90, atr * (sl_atr * 1.15))) if inv_px is not None else atr * sl_atr
     tp_dist = max(atr * tp_atr, sl_dist * 1.6)
     stop_loss = (entry - sl_dist) if direction == "LONG" else (entry + sl_dist)
     take_profit = (entry + tp_dist) if direction == "LONG" else (entry - tp_dist)
 
-    est_net_r = compute_net_r_estimate(
-        entry=entry,
-        sl_dist=sl_dist,
-        tp_dist=tp_dist,
-        spread_bps=spread_bps,
-        slippage_bps=slippage_bps,
-        carry_drag_pct=carry_drag_pct,
-        hold_hours=float(hold_hours),
-    )
-
-    trend_mom_score = float(
-        np.clip(
-            (abs(entry - ema200) / max(atr * 2.5, 1e-12)) * 0.65
-            + min(abs(mom4) * 90.0, 0.35),
-            0.0,
-            1.0,
-        )
-    )
-    vol_part_score = float(
-        np.clip(
-            ((vol_ratio - 0.75) / 1.15) * 0.65
-            + (np.clip(part_ratio, 0.5, 2.0) / 2.0) * 0.35,
-            0.0,
-            1.0,
-        )
-    )
+    est_net_r = compute_net_r_estimate(entry, sl_dist, tp_dist, spread_bps, slippage_bps, carry_drag_pct, float(hold_hours))
+    trend_mom = float(np.clip((abs(entry - ema200) / max(atr * 2.5, 1e-12)) * 0.65 + min(abs(mom4) * 90.0, 0.35), 0.0, 1.0))
+    vol_part = float(np.clip(((vol_ratio - 0.75) / 1.15) * 0.65 + (np.clip(part_ratio, 0.5, 2.0) / 2.0) * 0.35, 0.0, 1.0))
     macro_score = get_macro_alignment(context_dfs, symbol, direction)
-    vp_score = float(vp["vp_score"])
-    smc_score = float(setup_data["smc_score"])
-    pattern_score = float(setup_data["pattern_score"])
 
-    raw_conviction = (
-        pattern_score * 0.24
-        + smc_score * 0.32
-        + vp_score * 0.16
-        + vol_part_score * 0.12
+    raw_conv = (
+        setup_data["pattern_score"] * 0.22
+        + setup_data["smc_score"] * 0.28
+        + vp["vp_score"] * 0.14
+        + vol_part * 0.12
         + session_score * 0.08
-        + trend_mom_score * 0.05
+        + trend_mom * 0.05
         + macro_score * 0.03
+        + max(0.0, mtf_bonus + pd_bonus) * 0.50
     ) * 100.0
-    conviction_score = round(float(np.clip(raw_conviction, 0.0, 99.9)), 1)
+    conviction_score = round(float(np.clip(raw_conv, 0.0, 99.9)), 1)
 
-    confluence_bonus = (
-        (smc_score - 0.50) * 16.0
-        + (pattern_score - 0.50) * 12.0
-        + (vp_score - 0.50) * 8.0
+    win_prob_pct = round(
+        float(np.clip(
+            46.0 + (conviction_score - 55.0) * 0.30
+            + (setup_data["smc_score"] - 0.50) * 16.0
+            + (setup_data["pattern_score"] - 0.50) * 12.0
+            + (mtf_bonus + pd_bonus) * 35.0
+            + max(est_net_r - 1.2, 0.0) * 2.5
+            - vp["hvn_conflict"] * 3.5,
+            45.0, 84.0,
+        )),
+        1,
     )
-    raw_win_prob = (
-        46.0
-        + (conviction_score - 55.0) * 0.30
-        + confluence_bonus
-        + max(est_net_r - 1.2, 0.0) * 2.5
-        - vp["hvn_conflict"] * 3.5
-    )
-    win_prob_pct = round(float(np.clip(raw_win_prob, 45.0, 84.0)), 1)
 
     bar_ts = dt_utc.strftime("%Y-%m-%d %H:%M UTC")
-    bar_age_hours = round(max((now_utc - dt_utc).total_seconds() / 3600.0, 0.0), 1)
-    signal_id = hashlib.sha256(
-        f"{symbol}|{dt_utc.isoformat()}|{direction}|{setup_data['pattern_mode']}".encode(
-            "utf-8"
-        )
-    ).hexdigest()[:10]
-
-    setup_label = f"{setup_data['pattern_mode']}:{'+'.join(setup_data['confirmations'])}"
-
+    sid = hashlib.sha256(f"{symbol}|{dt_utc.isoformat()}|{direction}|{setup_data['pattern_mode']}".encode()).hexdigest()[:10]
     cand = {
-        "signal_id": signal_id,
+        "signal_id": sid,
         "created_at": now_utc.isoformat(),
         "utc_date": dt_utc.strftime("%Y-%m-%d"),
         "bar_timestamp": bar_ts,
-        "bar_age_hours": bar_age_hours,
+        "bar_age_hours": round(max((now_utc - dt_utc).total_seconds() / 3600.0, 0.0), 1),
         "session": session_name,
         "active_session": is_active_session,
-        "setup": setup_label,
+        "setup": f"{setup_data['pattern_mode']}:{'+'.join(setup_data['confirmations'])}",
         "pattern_mode": setup_data["pattern_mode"],
         "confirmations": ",".join(setup_data["confirmations"]),
-        "smc_score": round(smc_score, 2),
-        "vp_score": round(vp_score, 2),
+        "regime": regime,
+        "mtf_4h_bias": bias_4h,
+        "pd_zone": f"{pd_zone}({pd_pos:.2f})",
+        "trade_plan": "BE_at_1R_PARTIAL_at_2R",
         "poc": round(float(vp["poc"]), 6),
         "group": group,
         "symbol": symbol,
         "direction": direction,
         "entry": round(entry, 6),
+        "fill_price": np.nan,
         "stop_loss": round(stop_loss, 6),
         "take_profit": round(take_profit, 6),
         "est_net_r": round(est_net_r, 3),
+        "raw_win_prob_pct": win_prob_pct,
         "win_prob_pct": win_prob_pct,
         "conviction_score": conviction_score,
         "approval_required": True,
@@ -1412,92 +1059,38 @@ def evaluate_bar(
     return cand if _passes_pre_alert_sanity(cand, atr) else None
 
 
-def evaluate_lookback(
-    symbol: str,
-    group: str,
-    df: pd.DataFrame,
-    context_dfs: dict[str, pd.DataFrame],
-    lookback_bars: int,
-    spread_bps: float,
-    slippage_bps: float,
-    carry_drag_pct: float,
-    active_sessions_only: bool,
-    now_utc: datetime,
-) -> dict[str, Any] | None:
-    bars_to_check = max(int(lookback_bars), 1)
-    start_pos = max(len(df) - bars_to_check, 0)
-    best_cand: dict[str, Any] | None = None
-
-    for pos in range(start_pos, len(df)):
-        cand = evaluate_bar(
-            idx_pos=pos,
-            symbol=symbol,
-            group=group,
-            df=df,
-            context_dfs=context_dfs,
-            spread_bps=spread_bps,
-            slippage_bps=slippage_bps,
-            carry_drag_pct=carry_drag_pct,
-            active_sessions_only=active_sessions_only,
-            now_utc=now_utc,
-        )
-        if cand is None:
-            continue
-        if best_cand is None or (
-            cand["win_prob_pct"],
-            cand["conviction_score"],
-            cand["est_net_r"],
-        ) > (
-            best_cand["win_prob_pct"],
-            best_cand["conviction_score"],
-            best_cand["est_net_r"],
-        ):
-            best_cand = cand
-
-    return best_cand
+def evaluate_lookback(symbol: str, group: str, df: pd.DataFrame, context_dfs: dict[str, pd.DataFrame], lookback_bars: int, spread_bps: float, slippage_bps: float, carry_drag_pct: float, active_sessions_only: bool, now_utc: datetime, news_events: list[dict[str, Any]], news_window_min: int) -> dict[str, Any] | None:
+    best = None
+    for pos in range(max(len(df) - max(lookback_bars, 1), 0), len(df)):
+        cand = evaluate_bar(pos, symbol, group, df, context_dfs, spread_bps, slippage_bps, carry_drag_pct, active_sessions_only, now_utc, news_events, news_window_min)
+        if cand and (best is None or (cand["win_prob_pct"], cand["conviction_score"], cand["est_net_r"]) > (best["win_prob_pct"], best["conviction_score"], best["est_net_r"])):
+            best = cand
+    return best
 
 
 def load_prior_alerts(signals_file: str) -> dict[str, dict[str, float]]:
     path = Path(signals_file)
     if not path.exists():
         return {}
-    try:
-        df = pd.read_csv(path)
-    except Exception as exc:
-        log(f"[WARN] Could not read {signals_file}: {exc}")
-        return {}
+    df = pd.read_csv(path)
     if df.empty or "signal_id" not in df.columns:
         return {}
-
-    prior: dict[str, dict[str, float]] = {}
-    for _, row in df.iterrows():
-        sid = str(row.get("signal_id", "")).strip()
-        if not sid:
-            continue
-        win_p = (
-            float(row["win_prob_pct"])
-            if "win_prob_pct" in df.columns and pd.notna(row["win_prob_pct"])
-            else 0.0
-        )
-        conv = (
-            float(row["conviction_score"])
-            if "conviction_score" in df.columns and pd.notna(row["conviction_score"])
-            else 0.0
-        )
-        prior[sid] = {"win_prob_pct": win_p, "conviction_score": conv}
-    return prior
+    return {
+        str(r["signal_id"]).strip(): {
+            "win_prob_pct": float(r["win_prob_pct"]) if "win_prob_pct" in df.columns and pd.notna(r["win_prob_pct"]) else 0.0,
+            "conviction_score": float(r["conviction_score"]) if "conviction_score" in df.columns and pd.notna(r["conviction_score"]) else 0.0,
+        }
+        for _, r in df.iterrows()
+        if str(r.get("signal_id", "")).strip()
+    }
 
 
-def should_alert_candidate(
-    cand: dict[str, Any], prior_alerts: dict[str, dict[str, float]]
-) -> bool:
+def should_alert_candidate(cand: dict[str, Any], prior_alerts: dict[str, dict[str, float]]) -> bool:
     sid = str(cand["signal_id"])
     if sid not in prior_alerts:
         return True
     prev = prior_alerts[sid]
-    win_gain = float(cand["win_prob_pct"]) - prev.get("win_prob_pct", 0.0)
-    conv_gain = float(cand["conviction_score"]) - prev.get("conviction_score", 0.0)
-    return win_gain >= 3.0 or conv_gain >= 5.0
+    return (float(cand["win_prob_pct"]) - prev.get("win_prob_pct", 0.0) >= 3.0) or (float(cand["conviction_score"]) - prev.get("conviction_score", 0.0) >= 5.0)
 
 
 def strip_internal_fields(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1511,74 +1104,36 @@ def append_signals_csv(path_str: str, candidates: list[dict[str, Any]]) -> None:
     path = Path(path_str)
     df_new = pd.DataFrame(clean)
     if path.exists():
-        try:
-            df_old = pd.read_csv(path)
-            merged = pd.concat([df_old, df_new], ignore_index=True)
-            merged.to_csv(path, index=False)
-            return
-        except Exception as exc:
-            log(f"[WARN] Rewriting {path_str} due to read/merge issue: {exc}")
+        df_new = pd.concat([pd.read_csv(path), df_new], ignore_index=True)
     df_new.to_csv(path, index=False)
 
 
 def append_to_ledger(ledger_df: pd.DataFrame, candidates: list[dict[str, Any]]) -> pd.DataFrame:
     if not candidates:
         return ledger_df
-    existing_ids = set(ledger_df["signal_id"].astype(str)) if not ledger_df.empty else set()
+    existing = set(ledger_df["signal_id"].astype(str)) if not ledger_df.empty else set()
     rows = []
     for c in candidates:
         sid = str(c["signal_id"])
-        if sid in existing_ids:
+        if sid in existing:
             continue
-        rows.append(
-            {
-                "signal_id": sid,
-                "created_at": c["created_at"],
-                "bar_timestamp": c["bar_timestamp"],
-                "symbol": c["symbol"],
-                "group": c["group"],
-                "direction": c["direction"],
-                "session": c["session"],
-                "setup": c["setup"],
-                "pattern_mode": c["pattern_mode"],
-                "confirmations": c["confirmations"],
-                "entry": c["entry"],
-                "stop_loss": c["stop_loss"],
-                "take_profit": c["take_profit"],
-                "poc": c["poc"],
-                "est_net_r": c["est_net_r"],
-                "win_prob_pct": c["win_prob_pct"],
-                "conviction_score": c["conviction_score"],
-                "outcome": "PENDING",
-                "realized_r": np.nan,
-                "exit_reason": "",
-                "bars_held": 0,
-                "resolved_at": "",
-            }
-        )
-    if not rows:
-        return ledger_df
-    return pd.concat([ledger_df, pd.DataFrame(rows)], ignore_index=True)
+        rows.append({col: c.get(col, np.nan) for col in LEDGER_COLUMNS if col not in {"outcome", "realized_r", "exit_reason", "bars_held", "resolved_at"}} | {
+            "outcome": "PENDING", "realized_r": np.nan, "exit_reason": "", "bars_held": 0, "resolved_at": ""
+        })
+    return pd.concat([ledger_df, pd.DataFrame(rows)], ignore_index=True) if rows else ledger_df
 
 
-def write_approval_queue(
-    path_str: str,
-    candidates: list[dict[str, Any]],
-    current_session: str,
-    session_active: bool,
-    max_per_session: int,
-    rating_report: dict[str, Any],
-) -> None:
-    clean = strip_internal_fields(candidates)
+def write_approval_queue(path_str: str, candidates: list[dict[str, Any]], current_session: str, session_active: bool, max_per_session: int, rating_report: dict[str, Any]) -> None:
     payload = {
         "updated_at": datetime.now(timezone.utc).isoformat(),
-        "policy": "MANUAL_APPROVAL_REQUIRED_TOP_PER_ACTIVE_SESSION_SELF_RATED",
+        "policy": "MANUAL_APPROVAL_REQUIRED_SELF_RATED_CALIBRATED",
         "current_utc_session": current_session,
         "active_session_window": session_active,
         "max_per_session": max_per_session,
         "scanner_rating": rating_report["overall"],
         "recent_streak": rating_report["recent_streak"],
-        "candidates": clean,
+        "drift_flag": rating_report["drift_flag"],
+        "candidates": strip_internal_fields(candidates),
     }
     Path(path_str).write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
@@ -1592,65 +1147,27 @@ def send_ntfy_alert(candidates: list[dict[str, Any]], session_name: str) -> None
     if not topic:
         log("[NTFY] NTFY_TOPIC not set; skipping push alert.")
         return
-
     for c in candidates:
-        summary_msg = _clean_ntfy_header(
-            f"[{c['signal_id']}] {c['symbol']} {c['direction']} ({c['setup']}) | "
-            f"Win {c['win_prob_pct']:.1f}% | E {c['entry']} | SL {c['stop_loss']} | "
-            f"TP {c['take_profit']} | NetR {c['est_net_r']:+.2f}R | "
-            f"Score {c['conviction_score']} | Rating {c.get('rating_grade', 'C')} ({c.get('rating_score', 50.0)})",
+        msg = _clean_ntfy_header(
+            f"[{c['signal_id']}] {c['symbol']} {c['direction']} ({c['regime']}, 4H:{c['mtf_4h_bias']}, {c['pd_zone']}) | "
+            f"Win {c['win_prob_pct']:.1f}% | E {c['entry']} | SL {c['stop_loss']} | TP {c['take_profit']} | NetR {c['est_net_r']:+.2f}R",
             max_len=360,
         )
-        title_msg = _clean_ntfy_header(
-            f"{c['symbol']} {c['direction']} ({session_name}) Win {c['win_prob_pct']:.1f}%",
-            max_len=120,
-        )
-        base_headers = {
-            "Title": title_msg,
-            "Priority": "high",
-            "Tags": "chart_with_upwards_trend",
-        }
+        title = _clean_ntfy_header(f"{c['symbol']} {c['direction']} ({session_name}) Win {c['win_prob_pct']:.1f}%", max_len=120)
+        headers = {"Title": title, "Priority": "high", "Tags": "chart_with_upwards_trend"}
         chart_path = c.get("chart_path")
-        sent_image = False
-
-        if chart_path and Path(chart_path).exists():
-            img_headers = {
-                **base_headers,
-                "Filename": _clean_ntfy_header(Path(chart_path).name, max_len=80),
-                "Message": summary_msg,
-            }
-            try:
-                with open(chart_path, "rb") as img_fh:
-                    resp = requests.put(
-                        f"{server}/{topic}",
-                        data=img_fh,
-                        headers=img_headers,
-                        timeout=25,
-                    )
-                resp.raise_for_status()
-                sent_image = True
-                log(f"[NTFY] Sent annotated chart alert for {c['symbol']} [{c['signal_id']}] to '{server}/{topic}'.")
-            except requests.RequestException as exc:
-                log(f"[NTFY_WARN] Image PUT failed for {c['symbol']}: {exc}; retrying text alert.")
-
-        if not sent_image:
-            try:
-                resp = requests.post(
-                    f"{server}/{topic}",
-                    data=summary_msg.encode("utf-8"),
-                    headers=base_headers,
-                    timeout=15,
-                )
-                resp.raise_for_status()
-                log(f"[NTFY] Sent text alert for {c['symbol']} [{c['signal_id']}] to '{server}/{topic}'.")
-            except requests.RequestException as exc:
-                log(f"[NTFY_WARN] Failed to send alert for {c['symbol']}: {exc}")
+        try:
+            if chart_path and Path(chart_path).exists():
+                with open(chart_path, "rb") as fh:
+                    requests.put(f"{server}/{topic}", data=fh, headers={**headers, "Filename": Path(chart_path).name, "Message": msg}, timeout=25).raise_for_status()
+            else:
+                requests.post(f"{server}/{topic}", data=msg.encode("utf-8"), headers=headers, timeout=15).raise_for_status()
+        except requests.RequestException as exc:
+            log(f"[NTFY_WARN] {c['symbol']}: {exc}")
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="Forex/Crypto Scanner AI with self-rating outcome feedback loop"
-    )
+    parser = argparse.ArgumentParser(description="Forex/Crypto Scanner AI v2")
     parser.add_argument("--fx-spread-bps", type=float, default=1.5)
     parser.add_argument("--crypto-spread-bps", type=float, default=11.0)
     parser.add_argument("--slippage-bps", type=float, default=0.5)
@@ -1660,6 +1177,8 @@ def main() -> None:
     parser.add_argument("--min-win-prob", type=float, default=56.0)
     parser.add_argument("--max-bar-age-hours", type=float, default=6.0)
     parser.add_argument("--max-hold-bars", type=int, default=24)
+    parser.add_argument("--max-currency-exposure", type=int, default=2)
+    parser.add_argument("--news-window-min", type=int, default=45)
     parser.add_argument("--lookback-bars", type=int, default=3)
     parser.add_argument("--active-sessions-only", type=str, default="true")
     parser.add_argument("--max-per-session", type=int, default=2)
@@ -1668,145 +1187,98 @@ def main() -> None:
     parser.add_argument("--rating-file", type=str, default="performance_rating.json")
     parser.add_argument("--queue-file", type=str, default="pending_approval.json")
     parser.add_argument("--charts-dir", type=str, default="charts")
+    # Manual MT5 outcome CLI mode
+    parser.add_argument("--log-outcome-id", type=str, default="")
+    parser.add_argument("--outcome", type=str, choices=["MANUAL_WIN", "MANUAL_LOSS", "SKIPPED"], default="MANUAL_WIN")
+    parser.add_argument("--realized-r", type=float, default=np.nan)
+    parser.add_argument("--fill-price", type=float, default=np.nan)
     args = parser.parse_args()
 
-    active_sessions_only = parse_bool(args.active_sessions_only, default=True)
-    lookback_bars = max(int(args.lookback_bars), 1)
-    max_per_session = max(int(args.max_per_session), 1)
-    max_hold_bars = max(int(args.max_hold_bars), 4)
-
+    ledger_df = load_ledger(args.ledger_file)
     now_utc = datetime.now(timezone.utc)
-    today_str = now_utc.strftime("%Y-%m-%d")
+
+    if args.log_outcome_id:
+        mask = ledger_df["signal_id"].astype(str) == args.log_outcome_id.strip()
+        if not mask.any():
+            log(f"[MANUAL_ERR] signal_id '{args.log_outcome_id}' not found in {args.ledger_file}")
+            sys.exit(1)
+        ledger_df.loc[mask, "outcome"] = args.outcome
+        if not np.isnan(args.realized_r):
+            ledger_df.loc[mask, "realized_r"] = float(args.realized_r)
+        elif args.outcome == "MANUAL_LOSS":
+            ledger_df.loc[mask, "realized_r"] = -1.0
+        elif args.outcome == "SKIPPED":
+            ledger_df.loc[mask, "realized_r"] = 0.0
+        if not np.isnan(args.fill_price):
+            ledger_df.loc[mask, "fill_price"] = float(args.fill_price)
+        ledger_df.loc[mask, "exit_reason"] = "MT5_MANUAL_LOG"
+        ledger_df.loc[mask, "resolved_at"] = now_utc.isoformat()
+        save_ledger(args.ledger_file, ledger_df)
+        rating_report = compute_self_rating(ledger_df)
+        Path(args.rating_file).write_text(json.dumps(rating_report, indent=2), encoding="utf-8")
+        log(f"[MANUAL_OK] Logged {args.log_outcome_id} as {args.outcome}. Grade={rating_report['overall']['grade']} ({rating_report['overall']['rating_score']})")
+        return
+
+    active_sessions_only = parse_bool(args.active_sessions_only, default=True)
     current_session, _, session_active = classify_session(now_utc)
     prior_alerts = load_prior_alerts(args.signals_file)
-    ledger_df = load_ledger(args.ledger_file)
+    news_events = fetch_high_impact_events()
 
-    log(f"Forex Scanner AI started at {now_utc.isoformat()} | UTC Date: {today_str}")
-    log(f"Session: {current_session} (active={session_active}) | active_sessions_only={active_sessions_only}")
+    context_dfs = {k: fetch_1h(v, "60d") for k, v in CONTEXT_TICKERS.items()}
+    context_dfs = {k: v for k, v in context_dfs.items() if not v.empty}
 
-    context_dfs: dict[str, pd.DataFrame] = {}
-    for ctx_key, ctx_ticker in CONTEXT_TICKERS.items():
-        ctx_df = fetch_1h(ctx_ticker, period="60d")
-        if not ctx_df.empty:
-            context_dfs[ctx_key] = ctx_df
-
-    evaluated: list[dict[str, Any]] = []
     symbol_dfs: dict[str, pd.DataFrame] = {}
-
-    # Always fetch symbol 1H data so prior PENDING alerts can be resolved even during off-peak hours
-    for group, mapping, bps in [
-        ("FX", FX_SYMBOLS, args.fx_spread_bps),
-        ("CRYPTO", CRYPTO_SYMBOLS, args.crypto_spread_bps),
-    ]:
+    evaluated: list[dict[str, Any]] = []
+    for group, mapping, bps in [("FX", FX_SYMBOLS, args.fx_spread_bps), ("CRYPTO", CRYPTO_SYMBOLS, args.crypto_spread_bps)]:
         for sym, ticker in mapping.items():
-            df = fetch_1h(ticker, period="60d")
+            df = fetch_1h(ticker, "60d")
             if df.empty:
-                log(f"[DATA_WARN] {sym:8s} ({ticker}): empty or <220 1H bars")
                 continue
             symbol_dfs[sym] = df
-
             if active_sessions_only and not session_active:
                 continue
-
-            last_bar_dt = to_utc_datetime(df.index[-1])
-            bar_age_h = (now_utc - last_bar_dt).total_seconds() / 3600.0
-            if bar_age_h > args.max_bar_age_hours:
-                log(f"[DATA_STALE] {sym:8s}: latest bar is {bar_age_h:.1f}h old")
-
-            cand = evaluate_lookback(
-                symbol=sym,
-                group=group,
-                df=df,
-                context_dfs=context_dfs,
-                lookback_bars=lookback_bars,
-                spread_bps=bps,
-                slippage_bps=args.slippage_bps,
-                carry_drag_pct=args.carry_drag_pct,
-                active_sessions_only=active_sessions_only,
-                now_utc=now_utc,
-            )
-            if cand is not None:
+            cand = evaluate_lookback(sym, group, df, context_dfs, args.lookback_bars, bps, args.slippage_bps, args.carry_drag_pct, active_sessions_only, now_utc, news_events, args.news_window_min)
+            if cand:
                 evaluated.append(cand)
 
-    ledger_df, resolved_count = resolve_open_alerts(
-        ledger_df=ledger_df,
-        symbol_dfs=symbol_dfs,
-        now_utc=now_utc,
-        max_hold_bars=max_hold_bars,
-    )
+    ledger_df, resolved_count = resolve_open_alerts(ledger_df, symbol_dfs, now_utc, max(args.max_hold_bars, 4))
     rating_report = compute_self_rating(ledger_df)
     Path(args.rating_file).write_text(json.dumps(rating_report, indent=2), encoding="utf-8")
 
     ov = rating_report["overall"]
     log(
-        f"[RATING] resolved_now={resolved_count} | W={ov['wins']} L={ov['losses']} "
-        f"EXP={ov['expired']} PENDING={ov['pending']} | WR={ov['win_rate_pct']:.1f}% "
-        f"| avg_R={ov['avg_realized_r']:+.3f}R | PF={ov['profit_factor']:.2f} "
-        f"| grade={ov['grade']} ({ov['rating_score']}) | streak={rating_report['recent_streak']}"
+        f"[RATING] resolved_now={resolved_count} | W={ov['wins']} L={ov['losses']} EXP={ov['expired']} PENDING={ov['pending']} "
+        f"| WR={ov['win_rate_pct']:.1f}% | avg_R={ov['avg_realized_r']:+.3f}R | PF={ov['profit_factor']:.2f} "
+        f"| Brier={ov['brier_score']:.4f} | grade={ov['grade']} ({ov['rating_score']}) | drift={rating_report['drift_flag']}"
     )
 
-    calibrated: list[tuple[dict[str, Any], float]] = []
-    for cand in evaluated:
-        cal_cand, eff_min_conv = apply_feedback_calibration(
-            cand=cand,
-            rating_report=rating_report,
-            base_min_conviction=args.min_conviction,
-        )
-        calibrated.append((cal_cand, eff_min_conv))
-
-    calibrated.sort(
-        key=lambda item: (
-            item[0]["win_prob_pct"],
-            item[0]["conviction_score"],
-            item[0]["est_net_r"],
-        ),
-        reverse=True,
-    )
+    calibrated = [apply_feedback_calibration(c, rating_report, args.min_conviction) for c in evaluated]
+    calibrated.sort(key=lambda it: (it[0]["win_prob_pct"], it[0]["conviction_score"], it[0]["est_net_r"]), reverse=True)
 
     selected: list[dict[str, Any]] = []
     if not active_sessions_only or session_active:
         for cand, eff_min_conv in calibrated:
             if not should_alert_candidate(cand, prior_alerts):
                 continue
-            if (
-                cand["win_prob_pct"] >= args.min_win_prob
-                and cand["conviction_score"] >= eff_min_conv
-                and cand["est_net_r"] >= args.min_net_r
-            ):
+            if not check_currency_exposure(cand, ledger_df, selected, max(args.max_currency_exposure, 1)):
+                log(f"[EXPOSURE_SKIP] {cand['symbol']} exceeded max currency exposure ({args.max_currency_exposure})")
+                continue
+            if cand["win_prob_pct"] >= args.min_win_prob and cand["conviction_score"] >= eff_min_conv and cand["est_net_r"] >= args.min_net_r:
                 sym_df = symbol_dfs.get(cand["symbol"])
                 if sym_df is not None:
                     cand["chart_path"] = render_signal_chart(sym_df, cand, out_dir=args.charts_dir)
                 selected.append(cand)
-                if len(selected) >= max_per_session:
+                if len(selected) >= max(args.max_per_session, 1):
                     break
-
-    for c, eff_min_conv in calibrated:
-        is_sel = any(s["signal_id"] == c["signal_id"] for s in selected)
-        log(
-            f"[SCAN] {c['symbol']:8s} | {c['direction']:5s} | {c['session']:14s} "
-            f"| win%={c['win_prob_pct']:4.1f}% (adj {c['feedback_win_adj']:+.2f}) "
-            f"| score={c['conviction_score']:4.1f} (floor {eff_min_conv:.1f}) "
-            f"| net_R={c['est_net_r']:+.3f}R | selected={is_sel}"
-        )
 
     ledger_df = append_to_ledger(ledger_df, selected)
     save_ledger(args.ledger_file, ledger_df)
     append_signals_csv(args.signals_file, selected)
-    write_approval_queue(
-        path_str=args.queue_file,
-        candidates=selected,
-        current_session=current_session,
-        session_active=session_active,
-        max_per_session=max_per_session,
-        rating_report=rating_report,
-    )
+    write_approval_queue(args.queue_file, selected, current_session, session_active, max(args.max_per_session, 1), rating_report)
     send_ntfy_alert(selected, current_session)
 
     log("\n==== RESULTS ====")
-    log(
-        f"SESSION_SIGNALS | queued_now={len(selected):2d} | max_per_session={max_per_session} "
-        f"| session={current_session} | scanner_grade={ov['grade']} ({ov['rating_score']})"
-    )
+    log(f"SESSION_SIGNALS | queued_now={len(selected):2d} | max_per_session={max(args.max_per_session, 1)} | session={current_session} | scanner_grade={ov['grade']} ({ov['rating_score']})")
 
 
 if __name__ == "__main__":
