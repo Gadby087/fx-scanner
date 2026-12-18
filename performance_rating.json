@@ -1,5 +1,5 @@
 {
-  "updated_at": "2026-12-18T11:35:25.148130+00:00",
+  "updated_at": "2026-12-18T11:55:28.752308+00:00",
   "overall": {
     "total_alerts": 0,
     "pending": 0,
@@ -10,12 +10,14 @@
     "win_rate_pct": 50.0,
     "avg_realized_r": 0.0,
     "profit_factor": 1.0,
+    "brier_score": 0.25,
     "smoothed_win_rate": 0.5,
     "smoothed_avg_r": 0.0,
     "rating_score": 44.3,
     "grade": "D"
   },
   "recent_streak": "NEUTRAL",
+  "drift_flag": "OK",
   "streak_delta_win_pct": 0.0,
   "by_session": {},
   "by_symbol": {},

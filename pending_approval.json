@@ -1,6 +1,6 @@
 {
-  "updated_at": "2026-12-18T11:35:25.149541+00:00",
-  "policy": "MANUAL_APPROVAL_REQUIRED_TOP_PER_ACTIVE_SESSION_SELF_RATED",
+  "updated_at": "2026-12-18T11:55:28.753721+00:00",
+  "policy": "MANUAL_APPROVAL_REQUIRED_SELF_RATED_CALIBRATED",
   "current_utc_session": "LONDON",
   "active_session_window": true,
   "max_per_session": 2,
@@ -14,11 +14,13 @@
     "win_rate_pct": 50.0,
     "avg_realized_r": 0.0,
     "profit_factor": 1.0,
+    "brier_score": 0.25,
     "smoothed_win_rate": 0.5,
     "smoothed_avg_r": 0.0,
     "rating_score": 44.3,
     "grade": "D"
   },
   "recent_streak": "NEUTRAL",
+  "drift_flag": "OK",
   "candidates": []
 }
