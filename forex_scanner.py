@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Forex/Crypto Scanner AI with MTF, P/D, news guard, exposure caps, manual MT5 logging & calibration."""
+"""Forex/Crypto Scanner AI with MTF, P/D, news guard, non-blocking exposure/session caps, manual MT5 logging & calibration."""
 
 import argparse
 from datetime import datetime, timedelta, timezone
@@ -325,6 +325,8 @@ def fetch_high_impact_events() -> list[dict[str, Any]]:
     for url in NEWS_CALENDAR_URLS:
         try:
             resp = requests.get(url, timeout=8)
+            if resp.status_code == 404:
+                continue
             resp.raise_for_status()
             rows = resp.json()
             if not isinstance(rows, list):
@@ -716,10 +718,11 @@ def render_signal_chart(df: pd.DataFrame, cand: dict[str, Any], out_dir: str = "
         all_lvls = [lows.min(), highs.max(), entry, sl, tp, poc]
         pad = max((max(all_lvls) - min(all_lvls)) * 0.09, 1e-6)
         ax.set_ylim(min(all_lvls) - pad, max(all_lvls) + pad)
+        cap_badge = f" | {cand['cap_note']}" if cand.get("cap_note") and cand["cap_note"] != "WITHIN_LIMITS" else ""
         ax.set_title(
             f"{cand['symbol']} {cand['direction']} | {cand['regime']} | 4H:{cand['mtf_4h_bias']} | {cand['pd_zone']} | "
-            f"Win {cand['win_prob_pct']:.1f}% | NetR {cand['est_net_r']:+.2f}R | Score {cand['conviction_score']} | Grade {cand.get('rating_grade', 'C')}",
-            color="#f8fafc", fontsize=9.5, fontweight="bold", pad=10,
+            f"Win {cand['win_prob_pct']:.1f}% | NetR {cand['est_net_r']:+.2f}R | Score {cand['conviction_score']} | Grade {cand.get('rating_grade', 'C')}{cap_badge}",
+            color="#f8fafc", fontsize=9.2, fontweight="bold", pad=10,
         )
         out_path = Path(out_dir) / f"{cand['symbol'].replace('/', '_')}_{cand['signal_id']}.png"
         plt.tight_layout()
@@ -865,7 +868,7 @@ def compute_self_rating(ledger_df: pd.DataFrame) -> dict[str, Any]:
     if not ledger_df.empty:
         dec = ledger_df[ledger_df["outcome"].isin(["WIN", "LOSS", "MANUAL_WIN", "MANUAL_LOSS"])]
         if len(dec) >= 3:
-            last3 = [ "WIN" if x in {"WIN", "MANUAL_WIN"} else "LOSS" for x in dec["outcome"].tail(3) ]
+            last3 = ["WIN" if x in {"WIN", "MANUAL_WIN"} else "LOSS" for x in dec["outcome"].tail(3)]
             if all(o == "LOSS" for o in last3):
                 recent_streak, streak_delta = "COLD_3L", -3.5
             elif all(o == "WIN" for o in last3):
@@ -977,7 +980,6 @@ def evaluate_bar(idx_pos: int, symbol: str, group: str, df: pd.DataFrame, contex
     if direction is None or setup_data is None:
         return None
 
-    # Soft MTF & P/D alignment bonus/penalty
     mtf_bonus = 0.08 if ((direction == "LONG" and bias_4h == "BULLISH") or (direction == "SHORT" and bias_4h == "BEARISH")) else (-0.08 if bias_4h != "NEUTRAL" else 0.0)
     pd_bonus = 0.06 if ((direction == "LONG" and pd_zone == "DISCOUNT") or (direction == "SHORT" and pd_zone == "PREMIUM")) else (-0.05 if ((direction == "LONG" and pd_zone == "PREMIUM") or (direction == "SHORT" and pd_zone == "DISCOUNT")) else 0.0)
 
@@ -1123,10 +1125,11 @@ def append_to_ledger(ledger_df: pd.DataFrame, candidates: list[dict[str, Any]]) 
     return pd.concat([ledger_df, pd.DataFrame(rows)], ignore_index=True) if rows else ledger_df
 
 
-def write_approval_queue(path_str: str, candidates: list[dict[str, Any]], current_session: str, session_active: bool, max_per_session: int, rating_report: dict[str, Any]) -> None:
+def write_approval_queue(path_str: str, candidates: list[dict[str, Any]], current_session: str, session_active: bool, max_per_session: int, rating_report: dict[str, Any], enforce_caps: bool) -> None:
     payload = {
         "updated_at": datetime.now(timezone.utc).isoformat(),
-        "policy": "MANUAL_APPROVAL_REQUIRED_SELF_RATED_CALIBRATED",
+        "policy": "MANUAL_APPROVAL_REQUIRED_ALL_VALID_SETUPS" if not enforce_caps else "MANUAL_APPROVAL_REQUIRED_CAPPED",
+        "enforce_caps": enforce_caps,
         "current_utc_session": current_session,
         "active_session_window": session_active,
         "max_per_session": max_per_session,
@@ -1148,9 +1151,10 @@ def send_ntfy_alert(candidates: list[dict[str, Any]], session_name: str) -> None
         log("[NTFY] NTFY_TOPIC not set; skipping push alert.")
         return
     for c in candidates:
+        cap_tag = f" | WARN:{c['cap_note']}" if c.get("cap_note") and c["cap_note"] != "WITHIN_LIMITS" else ""
         msg = _clean_ntfy_header(
             f"[{c['signal_id']}] {c['symbol']} {c['direction']} ({c['regime']}, 4H:{c['mtf_4h_bias']}, {c['pd_zone']}) | "
-            f"Win {c['win_prob_pct']:.1f}% | E {c['entry']} | SL {c['stop_loss']} | TP {c['take_profit']} | NetR {c['est_net_r']:+.2f}R",
+            f"Win {c['win_prob_pct']:.1f}% | E {c['entry']} | SL {c['stop_loss']} | TP {c['take_profit']} | NetR {c['est_net_r']:+.2f}R{cap_tag}",
             max_len=360,
         )
         title = _clean_ntfy_header(f"{c['symbol']} {c['direction']} ({session_name}) Win {c['win_prob_pct']:.1f}%", max_len=120)
@@ -1167,7 +1171,7 @@ def send_ntfy_alert(candidates: list[dict[str, Any]], session_name: str) -> None
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Forex/Crypto Scanner AI v2")
+    parser = argparse.ArgumentParser(description="Forex/Crypto Scanner AI v2 (non-blocking caps)")
     parser.add_argument("--fx-spread-bps", type=float, default=1.5)
     parser.add_argument("--crypto-spread-bps", type=float, default=11.0)
     parser.add_argument("--slippage-bps", type=float, default=0.5)
@@ -1182,6 +1186,7 @@ def main() -> None:
     parser.add_argument("--lookback-bars", type=int, default=3)
     parser.add_argument("--active-sessions-only", type=str, default="true")
     parser.add_argument("--max-per-session", type=int, default=2)
+    parser.add_argument("--enforce-caps", type=str, default="false")
     parser.add_argument("--signals-file", type=str, default="signals_log.csv")
     parser.add_argument("--ledger-file", type=str, default="alert_ledger.csv")
     parser.add_argument("--rating-file", type=str, default="performance_rating.json")
@@ -1220,6 +1225,10 @@ def main() -> None:
         return
 
     active_sessions_only = parse_bool(args.active_sessions_only, default=True)
+    enforce_caps = parse_bool(args.enforce_caps, default=False)
+    max_per_sess = max(args.max_per_session, 1)
+    max_ccy_exp = max(args.max_currency_exposure, 1)
+
     current_session, _, session_active = classify_session(now_utc)
     prior_alerts = load_prior_alerts(args.signals_file)
     news_events = fetch_high_impact_events()
@@ -1259,26 +1268,58 @@ def main() -> None:
     if not active_sessions_only or session_active:
         for cand, eff_min_conv in calibrated:
             if not should_alert_candidate(cand, prior_alerts):
+                log(f"[DEDUP_SKIP] {cand['symbol']:8s} | {cand['signal_id']} already alerted without significant score gain")
                 continue
-            if not check_currency_exposure(cand, ledger_df, selected, max(args.max_currency_exposure, 1)):
-                log(f"[EXPOSURE_SKIP] {cand['symbol']} exceeded max currency exposure ({args.max_currency_exposure})")
+
+            passes_quality = (
+                cand["win_prob_pct"] >= args.min_win_prob
+                and cand["conviction_score"] >= eff_min_conv
+                and cand["est_net_r"] >= args.min_net_r
+            )
+            if not passes_quality:
+                log(
+                    f"[FILTER_SKIP] {cand['symbol']:8s} | win%={cand['win_prob_pct']:.1f}% (min {args.min_win_prob:.1f}) "
+                    f"| score={cand['conviction_score']:.1f} (min {eff_min_conv:.1f}) "
+                    f"| net_R={cand['est_net_r']:+.2f}R (min {args.min_net_r:.2f})"
+                )
                 continue
-            if cand["win_prob_pct"] >= args.min_win_prob and cand["conviction_score"] >= eff_min_conv and cand["est_net_r"] >= args.min_net_r:
-                sym_df = symbol_dfs.get(cand["symbol"])
-                if sym_df is not None:
-                    cand["chart_path"] = render_signal_chart(sym_df, cand, out_dir=args.charts_dir)
-                selected.append(cand)
-                if len(selected) >= max(args.max_per_session, 1):
-                    break
+
+            within_exposure = check_currency_exposure(cand, ledger_df, selected, max_ccy_exp)
+            within_session_cap = len(selected) < max_per_sess
+
+            notes = []
+            if not within_exposure:
+                notes.append(f"OVER_EXPOSURE(>{max_ccy_exp})")
+            if not within_session_cap:
+                notes.append(f"OVER_SESSION_CAP(>{max_per_sess})")
+
+            if enforce_caps and notes:
+                log(f"[CAP_SKIP] {cand['symbol']:8s} | {' & '.join(notes)}")
+                continue
+
+            cand["exposure_warning"] = not within_exposure
+            cand["cap_note"] = " | ".join(notes) if notes else "WITHIN_LIMITS"
+
+            sym_df = symbol_dfs.get(cand["symbol"])
+            if sym_df is not None:
+                cand["chart_path"] = render_signal_chart(sym_df, cand, out_dir=args.charts_dir)
+            selected.append(cand)
+            log(
+                f"[SELECTED] {cand['symbol']:8s} | {cand['direction']:5s} | win%={cand['win_prob_pct']:.1f}% "
+                f"| score={cand['conviction_score']:.1f} | net_R={cand['est_net_r']:+.2f}R | {cand['cap_note']}"
+            )
 
     ledger_df = append_to_ledger(ledger_df, selected)
     save_ledger(args.ledger_file, ledger_df)
     append_signals_csv(args.signals_file, selected)
-    write_approval_queue(args.queue_file, selected, current_session, session_active, max(args.max_per_session, 1), rating_report)
+    write_approval_queue(args.queue_file, selected, current_session, session_active, max_per_sess, rating_report, enforce_caps)
     send_ntfy_alert(selected, current_session)
 
     log("\n==== RESULTS ====")
-    log(f"SESSION_SIGNALS | queued_now={len(selected):2d} | max_per_session={max(args.max_per_session, 1)} | session={current_session} | scanner_grade={ov['grade']} ({ov['rating_score']})")
+    log(
+        f"SESSION_SIGNALS | queued_now={len(selected):2d} | max_per_session={max_per_sess} "
+        f"| enforce_caps={enforce_caps} | session={current_session} | scanner_grade={ov['grade']} ({ov['rating_score']})"
+    )
 
 
 if __name__ == "__main__":
