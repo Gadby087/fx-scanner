@@ -1,21 +1,24 @@
 {
-  "updated_at": "2026-12-18T10:37:08.627418+00:00",
-  "policy": "MANUAL_APPROVAL_REQUIRED_TOP_PER_ACTIVE_SESSION",
-  "priority_factors": [
-    "TRENDLINE",
-    "TREND_PULLBACK",
-    "TREND_REJECTION",
-    "BOS",
-    "CHOCH",
-    "OB_OD",
-    "VALID_FVG",
-    "VALID_LIQ_SWEEP",
-    "VOLUME_PROFILE"
-  ],
+  "updated_at": "2026-12-18T11:24:41.376154+00:00",
+  "policy": "MANUAL_APPROVAL_REQUIRED_TOP_PER_ACTIVE_SESSION_SELF_RATED",
   "current_utc_session": "LONDON",
   "active_session_window": true,
   "max_per_session": 2,
-  "daily_limit_enabled": false,
-  "session_run_lockout_enabled": false,
+  "scanner_rating": {
+    "total_alerts": 0,
+    "pending": 0,
+    "wins": 0,
+    "losses": 0,
+    "expired": 0,
+    "decisive": 0,
+    "win_rate_pct": 50.0,
+    "avg_realized_r": 0.0,
+    "profit_factor": 1.0,
+    "smoothed_win_rate": 0.5,
+    "smoothed_avg_r": 0.0,
+    "rating_score": 44.3,
+    "grade": "D"
+  },
+  "recent_streak": "NEUTRAL",
   "candidates": []
 }
