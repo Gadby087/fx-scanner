@@ -1,8 +1,8 @@
 {
-  "updated_at": "2026-12-18T17:59:17.430489+00:00",
+  "updated_at": "2026-12-18T18:43:18.392786+00:00",
   "overall": {
-    "total_alerts": 1,
-    "pending": 1,
+    "total_alerts": 2,
+    "pending": 2,
     "wins": 0,
     "losses": 0,
     "expired": 0,
@@ -21,8 +21,8 @@
   "streak_delta_win_pct": 0.0,
   "by_session": {
     "LDN_NY_OVERLAP": {
-      "total_alerts": 1,
-      "pending": 1,
+      "total_alerts": 2,
+      "pending": 2,
       "wins": 0,
       "losses": 0,
       "expired": 0,
@@ -38,6 +38,22 @@
     }
   },
   "by_symbol": {
+    "GBP/USD": {
+      "total_alerts": 1,
+      "pending": 1,
+      "wins": 0,
+      "losses": 0,
+      "expired": 0,
+      "decisive": 0,
+      "win_rate_pct": 50.0,
+      "avg_realized_r": 0.0,
+      "profit_factor": 1.0,
+      "brier_score": 0.25,
+      "smoothed_win_rate": 0.5,
+      "smoothed_avg_r": 0.0,
+      "rating_score": 44.3,
+      "grade": "D"
+    },
     "USD/JPY": {
       "total_alerts": 1,
       "pending": 1,
