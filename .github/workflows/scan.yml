@@ -2,37 +2,8 @@ name: scan
 
 on:
   schedule:
-    - cron: "5 * * * *"
+    - cron: "0 * * * *"
   workflow_dispatch:
-    inputs:
-      min_conviction:
-        description: "Minimum conviction score"
-        required: false
-        default: "55.0"
-      min_net_r:
-        description: "Minimum estimated net R"
-        required: false
-        default: "1.00"
-      min_win_prob:
-        description: "Minimum estimated win probability (%)"
-        required: false
-        default: "52.0"
-      max_bar_age_hours:
-        description: "Maximum bar age warning threshold (hours)"
-        required: false
-        default: "6.0"
-      lookback_bars:
-        description: "Number of recent 1H bars to scan per symbol"
-        required: false
-        default: "3"
-      active_sessions_only:
-        description: "Only queue alerts during active London/NY/Overlap windows (true/false)"
-        required: false
-        default: "true"
-      max_per_session:
-        description: "Maximum top setups queued per active session"
-        required: false
-        default: "2"
 
 permissions:
   contents: write
@@ -43,6 +14,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -52,57 +26,54 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          pip install matplotlib numpy pandas requests yfinance
 
       - name: Run Forex Scanner AI
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           NTFY_SERVER: ${{ secrets.NTFY_SERVER }}
         run: |
+          mkdir -p artifacts
           python forex_scanner.py \
-            --min-conviction "${{ inputs.min_conviction || '55.0' }}" \
-            --min-net-r "${{ inputs.min_net_r || '1.00' }}" \
-            --min-win-prob "${{ inputs.min_win_prob || '52.0' }}" \
-            --max-bar-age-hours "${{ inputs.max_bar_age_hours || '6.0' }}" \
-            --lookback-bars "${{ inputs.lookback_bars || '3' }}" \
-            --active-sessions-only "${{ inputs.active_sessions_only || 'true' }}" \
-            --max-per-session "${{ inputs.max_per_session || '2' }}" \
-            --signals-file "signals_log.csv" \
-            --queue-file "pending_approval.json" \
-            --charts-dir "charts" | tee scan_output.txt
+            --signals-file signals_log.csv \
+            --ledger-file alert_ledger.csv \
+            --rating-file performance_rating.json \
+            --queue-file pending_approval.json \
+            --charts-dir charts \
+            | tee artifacts/scan_output.txt
+          cp -f signals_log.csv pending_approval.json alert_ledger.csv performance_rating.json artifacts/ 2>/dev/null || true
 
-      - name: Publish job summary
-        if: always()
+      - name: Write job summary
         run: |
           {
             echo "## Forex Scanner AI results"
-            echo ""
             echo '```text'
-            awk '/==== RESULTS ====/{flag=1} flag' scan_output.txt || true
+            sed -n '/==== RESULTS ====/,$p' artifacts/scan_output.txt 2>/dev/null || tail -n 20 artifacts/scan_output.txt
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload scan report artifact
-        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: scan-report-${{ github.run_id }}
           path: |
-            scan_output.txt
-            pending_approval.json
-            signals_log.csv
+            artifacts/scan_output.txt
+            artifacts/signals_log.csv
+            artifacts/pending_approval.json
+            artifacts/alert_ledger.csv
+            artifacts/performance_rating.json
             charts/*.png
           if-no-files-found: ignore
 
       - name: Commit updated scanner state
-        if: success()
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add pending_approval.json signals_log.csv
-          if ! git diff --cached --quiet; then
-            git commit -m "chore(scanner): update top session setups and signals log [skip ci]"
-            git push
-          else
+          git add -f signals_log.csv pending_approval.json alert_ledger.csv performance_rating.json 2>/dev/null || true
+          if git diff --cached --quiet; then
             echo "No state changes to commit."
+          else
+            git commit -m "chore(scanner): persist ledger and rating state [run ${{ github.run_id }}]"
+            git pull --rebase origin main
+            git push origin main
           fi
