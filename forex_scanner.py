@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Forex/Crypto Scanner AI v4.3: 1-4B SMC window + sweep-enforced Support/Rejection Retest alerts."""
+"""Forex/Crypto Scanner AI v4.4: 1-4B SMC window + sweep-enforced retests + NA-safe CSV loading."""
 
 import argparse
 from datetime import datetime, timedelta, timezone
@@ -48,6 +48,8 @@ NEWS_CALENDAR_URLS = [
     "https://nfs.faireconomy.media/ff_calendar_nextweek.json",
 ]
 
+NA_VALUES = ["NA", "N/A", "na", "n/a", "null", "NULL", "None", "NONE", "nan", "NaN", ""]
+
 LEDGER_COLUMNS = [
     "signal_id",
     "created_at",
@@ -78,6 +80,20 @@ LEDGER_COLUMNS = [
     "exit_reason",
     "bars_held",
     "resolved_at",
+]
+
+NUMERIC_LEDGER_COLUMNS = [
+    "entry",
+    "fill_price",
+    "stop_loss",
+    "take_profit",
+    "poc",
+    "est_net_r",
+    "raw_win_prob_pct",
+    "win_prob_pct",
+    "conviction_score",
+    "realized_r",
+    "bars_held",
 ]
 
 
@@ -392,7 +408,7 @@ def detect_smc_window(
     row = df.iloc[idx_pos]
     prev1 = df.iloc[idx_pos - 1] if idx_pos >= 1 else row
 
-    open_px, high_px, low_px = float(row["Open"]), float(row["High"]), float(row["Low"])
+    high_px, low_px = float(row["High"]), float(row["Low"])
     ema20, ema200 = float(row["ema20"]), float(row["ema200"])
 
     win_low = float(win_df["Low"].min())
@@ -574,7 +590,6 @@ def detect_support_rejection_retest(
     start_pos = max(1, idx_pos - win_len + 1)
     win_df = df.iloc[start_pos : idx_pos + 1]
 
-    # Measure historical support/resistance before the current 1-4B sweep window
     hist = df.iloc[max(0, start_pos - 36) : start_pos]
     if len(hist) < 16:
         return None
@@ -590,7 +605,6 @@ def detect_support_rejection_retest(
     tol = max(atr * tol_atr, 1e-6)
     min_sweep = max(atr * 0.05, 1e-6)
 
-    # Support retest (LONG): prior multi-touch support -> 1-4B liquidity sweep below -> close reclaim above
     prior_lows = hist["Low"].to_numpy(float)
     sup_level = float(np.percentile(prior_lows, 15))
     touches_sup = int(np.sum(np.abs(prior_lows - sup_level) <= tol))
@@ -620,7 +634,6 @@ def detect_support_rejection_retest(
             },
         }
 
-    # Rejection retest (SHORT): prior multi-touch resistance -> 1-4B liquidity sweep above -> close reclaim below
     prior_highs = hist["High"].to_numpy(float)
     res_level = float(np.percentile(prior_highs, 85))
     touches_res = int(np.sum(np.abs(prior_highs - res_level) <= tol))
@@ -807,20 +820,35 @@ def _passes_pre_alert_sanity(cand: dict[str, Any], atr: float) -> bool:
     return (sl < entry - min_gap and tp > entry + min_gap) if cand["direction"] == "LONG" else (sl > entry + min_gap and tp < entry - min_gap)
 
 
+def _safe_float(val: Any, default: float = np.nan) -> float:
+    num = pd.to_numeric(val, errors="coerce")
+    if pd.isna(num) or not np.isfinite(float(num)):
+        return default
+    return float(num)
+
+
 def load_ledger(ledger_path: str) -> pd.DataFrame:
     path = Path(ledger_path)
     if not path.exists():
         return pd.DataFrame(columns=LEDGER_COLUMNS)
-    df = pd.read_csv(path)
+    df = pd.read_csv(path, na_values=NA_VALUES, keep_default_na=True)
     for col in LEDGER_COLUMNS:
         if col not in df.columns:
             df[col] = np.nan
+    for num_col in NUMERIC_LEDGER_COLUMNS:
+        df[num_col] = pd.to_numeric(df[num_col], errors="coerce")
     return df[LEDGER_COLUMNS].copy()
 
 
 def save_ledger(ledger_path: str, df: pd.DataFrame) -> None:
     Path(ledger_path).parent.mkdir(parents=True, exist_ok=True)
-    df[LEDGER_COLUMNS].to_csv(ledger_path, index=False)
+    out = df.copy()
+    for col in LEDGER_COLUMNS:
+        if col not in out.columns:
+            out[col] = np.nan
+    for num_col in NUMERIC_LEDGER_COLUMNS:
+        out[num_col] = pd.to_numeric(out[num_col], errors="coerce")
+    out[LEDGER_COLUMNS].to_csv(ledger_path, index=False, na_rep="")
 
 
 def resolve_open_alerts(ledger_df: pd.DataFrame, symbol_dfs: dict[str, pd.DataFrame], now_utc: datetime, max_hold_bars: int = 24) -> tuple[pd.DataFrame, int]:
@@ -835,8 +863,11 @@ def resolve_open_alerts(ledger_df: pd.DataFrame, symbol_dfs: dict[str, pd.DataFr
         if sym_df is None or sym_df.empty:
             continue
         created_dt = to_utc_datetime(row.get("bar_timestamp") or row.get("created_at"))
-        entry = float(row["fill_price"]) if pd.notna(row.get("fill_price")) and float(row["fill_price"]) > 0 else float(row["entry"])
-        sl, tp = float(row["stop_loss"]), float(row["take_profit"])
+        fill_val = _safe_float(row.get("fill_price"))
+        entry = fill_val if np.isfinite(fill_val) and fill_val > 0 else _safe_float(row.get("entry"))
+        sl, tp = _safe_float(row.get("stop_loss")), _safe_float(row.get("take_profit"))
+        if not (np.isfinite(entry) and np.isfinite(sl) and np.isfinite(tp)):
+            continue
         direction = str(row["direction"]).strip().upper()
         sl_dist = max(abs(entry - sl), 1e-12)
         sub_bars = sym_df[sym_df.index > created_dt]
@@ -1228,17 +1259,19 @@ def load_prior_alerts(signals_file: str) -> dict[str, dict[str, float]]:
     path = Path(signals_file)
     if not path.exists():
         return {}
-    df = pd.read_csv(path)
+    df = pd.read_csv(path, na_values=NA_VALUES, keep_default_na=True)
     if df.empty or "signal_id" not in df.columns:
         return {}
-    return {
-        str(r["signal_id"]).strip(): {
-            "win_prob_pct": float(r["win_prob_pct"]) if "win_prob_pct" in df.columns and pd.notna(r["win_prob_pct"]) else 0.0,
-            "conviction_score": float(r["conviction_score"]) if "conviction_score" in df.columns and pd.notna(r["conviction_score"]) else 0.0,
+    out: dict[str, dict[str, float]] = {}
+    for _, r in df.iterrows():
+        sid = str(r.get("signal_id", "")).strip()
+        if not sid or sid.lower() in {"nan", "none", "na"}:
+            continue
+        out[sid] = {
+            "win_prob_pct": _safe_float(r.get("win_prob_pct"), 0.0),
+            "conviction_score": _safe_float(r.get("conviction_score"), 0.0),
         }
-        for _, r in df.iterrows()
-        if str(r.get("signal_id", "")).strip()
-    }
+    return out
 
 
 def should_alert_candidate(cand: dict[str, Any], prior_alerts: dict[str, dict[str, float]]) -> bool:
@@ -1260,8 +1293,9 @@ def append_signals_csv(path_str: str, candidates: list[dict[str, Any]]) -> None:
     path = Path(path_str)
     df_new = pd.DataFrame(clean)
     if path.exists():
-        df_new = pd.concat([pd.read_csv(path), df_new], ignore_index=True)
-    df_new.to_csv(path, index=False)
+        df_old = pd.read_csv(path, na_values=NA_VALUES, keep_default_na=True)
+        df_new = pd.concat([df_old, df_new], ignore_index=True)
+    df_new.to_csv(path, index=False, na_rep="")
 
 
 def append_to_ledger(ledger_df: pd.DataFrame, candidates: list[dict[str, Any]]) -> pd.DataFrame:
@@ -1331,7 +1365,7 @@ def send_ntfy_alert(candidates: list[dict[str, Any]], session_name: str) -> None
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Forex/Crypto Scanner AI v4.3")
+    parser = argparse.ArgumentParser(description="Forex/Crypto Scanner AI v4.4")
     parser.add_argument("--fx-spread-bps", type=float, default=1.5)
     parser.add_argument("--crypto-spread-bps", type=float, default=11.0)
     parser.add_argument("--slippage-bps", type=float, default=0.5)
@@ -1375,14 +1409,16 @@ def main() -> None:
             log(f"[MANUAL_ERR] signal_id '{args.log_outcome_id}' not found in {args.ledger_file}")
             sys.exit(1)
         ledger_df.loc[mask, "outcome"] = args.outcome
-        if not np.isnan(args.realized_r):
-            ledger_df.loc[mask, "realized_r"] = float(args.realized_r)
+        realized_val = _safe_float(args.realized_r)
+        if np.isfinite(realized_val):
+            ledger_df.loc[mask, "realized_r"] = realized_val
         elif args.outcome == "MANUAL_LOSS":
             ledger_df.loc[mask, "realized_r"] = -1.0
         elif args.outcome == "SKIPPED":
             ledger_df.loc[mask, "realized_r"] = 0.0
-        if not np.isnan(args.fill_price):
-            ledger_df.loc[mask, "fill_price"] = float(args.fill_price)
+        fill_val = _safe_float(args.fill_price)
+        if np.isfinite(fill_val):
+            ledger_df.loc[mask, "fill_price"] = fill_val
         ledger_df.loc[mask, "exit_reason"] = "MT5_MANUAL_LOG"
         ledger_df.loc[mask, "resolved_at"] = now_utc.isoformat()
         save_ledger(args.ledger_file, ledger_df)
