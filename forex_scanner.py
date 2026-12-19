@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Forex/Crypto Scanner AI v4.4: 1-4B SMC window + sweep-enforced retests + NA-safe CSV loading."""
+"""Forex/Crypto Scanner AI v4.5: 1-4B SMC window + sweep-enforced retests + NA-safe CSV loading + guaranteed RESULTS output."""
 
 import argparse
 from datetime import datetime, timedelta, timezone
@@ -1365,7 +1365,7 @@ def send_ntfy_alert(candidates: list[dict[str, Any]], session_name: str) -> None
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Forex/Crypto Scanner AI v4.4")
+    parser = argparse.ArgumentParser(description="Forex/Crypto Scanner AI v4.5")
     parser.add_argument("--fx-spread-bps", type=float, default=1.5)
     parser.add_argument("--crypto-spread-bps", type=float, default=11.0)
     parser.add_argument("--slippage-bps", type=float, default=0.5)
@@ -1523,12 +1523,15 @@ def main() -> None:
     write_approval_queue(args.queue_file, selected, current_session, session_active, max_per_sess, rating_report, enforce_caps, strict_confluence, args.target_rr, args.entry_mode, sweep_window_bars, alert_retests)
     send_ntfy_alert(selected, current_session)
 
-    log("\n==== RESULTS ====")
-    log(
+    results_line = (
         f"SESSION_SIGNALS | queued_now={len(selected):2d} | max_per_session={max_per_sess} "
         f"| enforce_caps={enforce_caps} | alert_retests={alert_retests} | crypto_24_7={crypto_24_7} "
         f"| session={current_session} | scanner_grade={ov['grade']} ({ov['rating_score']})"
     )
+    log("\n==== RESULTS ====")
+    log(results_line)
+    if not selected:
+        log("[INFO] No new sweep-backed setups passed dedup/floor filters on this run.")
 
 
 if __name__ == "__main__":
