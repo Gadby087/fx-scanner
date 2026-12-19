@@ -36,16 +36,30 @@ jobs:
           mkdir -p artifacts charts
 
           SCRIPT=""
-          if [ -f "fx-scanner.py" ]; then
-            SCRIPT="fx-scanner.py"
-          elif [ -f "fx-scanner/fx-scanner.py" ]; then
-            SCRIPT="fx-scanner/fx-scanner.py"
-          else
-            echo "[FATAL] fx-scanner.py not found in repo" >&2
-            find . -maxdepth 3 -name "*.py" >&2 || true
+          for candidate in \
+            "fx-scanner.py" \
+            "fx_scanner.py" \
+            "fx-scanner/fx-scanner.py" \
+            "src/fx-scanner.py"; do
+            if [ -f "$candidate" ]; then
+              SCRIPT="$candidate"
+              break
+            fi
+          done
+
+          if [ -z "$SCRIPT" ]; then
+            SCRIPT="$(find . -maxdepth 3 -type f -iname '*scanner*.py' | head -n 1 || true)"
+          fi
+
+          if [ -z "$SCRIPT" ]; then
+            {
+              echo "[FATAL] No scanner Python script found. Files in repo:"
+              find . -maxdepth 3 -not -path '*/.*' | sort
+            } | tee artifacts/output.txt
             exit 2
           fi
 
+          echo "[INFO] Using script: $SCRIPT" | tee artifacts/output.txt
           python "$SCRIPT" \
             --signals-file signals_log.csv \
             --ledger-file alert_ledger.csv \
@@ -62,7 +76,7 @@ jobs:
             --min-conviction 56.0 \
             --lookback-bars 6 \
             --enforce-caps false \
-            2>&1 | tee artifacts/output.txt
+            2>&1 | tee -a artifacts/output.txt
 
       - name: Write job summary
         if: always()
@@ -73,7 +87,7 @@ jobs:
             echo ""
             if [ -f artifacts/output.txt ]; then
               echo '```text'
-              grep -E "RESULTS|SESSION_SIGNALS|[RATING]|[SELECTED]|[INFO]|[FATAL]|can't open file" artifacts/output.txt || tail -n 15 artifacts/output.txt
+              grep -E "RESULTS|SESSION_SIGNALS|[RATING]|[SELECTED]|[INFO]|[FATAL]|can't open file|Traceback" artifacts/output.txt || tail -n 20 artifacts/output.txt
               echo '```'
             else
               echo "No output log generated."
