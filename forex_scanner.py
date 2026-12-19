@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Forex/Crypto Scanner AI v4.1: 1-4 1H candle SMC window, retest entries, 1:2-1:3 R:R & self-rating."""
+"""Forex/Crypto Scanner AI v4.2: 1-4B SMC window + Support/Rejection Retest alerts + 24/7 crypto option."""
 
 import argparse
 from datetime import datetime, timedelta, timezone
@@ -345,7 +345,9 @@ def is_news_blackout(symbol: str, bar_dt: datetime, events: list[dict[str, Any]]
     return False, ""
 
 
-def classify_session(ts_utc: datetime) -> tuple[str, float, bool]:
+def classify_session(ts_utc: datetime, group: str = "FX", crypto_24_7: bool = True) -> tuple[str, float, bool]:
+    if group == "CRYPTO" and crypto_24_7:
+        return "CRYPTO_24_7", 0.85, True
     hour = ts_utc.hour
     if 12 <= hour < 16:
         return "LDN_NY_OVERLAP", 1.00, True
@@ -391,7 +393,7 @@ def detect_smc_window(
     prev1 = df.iloc[idx_pos - 1] if idx_pos >= 1 else row
 
     open_px, high_px, low_px = float(row["Open"]), float(row["High"]), float(row["Low"])
-    ema20, ema50, ema200 = float(row["ema20"]), float(row["ema50"]), float(row["ema200"])
+    ema20, ema200 = float(row["ema20"]), float(row["ema200"])
 
     win_low = float(win_df["Low"].min())
     win_high = float(win_df["High"].max())
@@ -412,11 +414,11 @@ def detect_smc_window(
     pullback_quality = rejection_quality = 0.0
 
     safe_atr = max(atr, 1e-12)
-    not_overextended_close = (abs(entry - ema20) / safe_atr) <= 1.30
+    not_overextended_close = (abs(entry - ema20) / safe_atr) <= 1.35
     no_post_spike_chop = not (
-        float(prev1.get("upper_wick_ratio", 0.0) or 0.0) >= 0.48 and float(prev1["High"]) - entry > atr * 0.80
+        float(prev1.get("upper_wick_ratio", 0.0) or 0.0) >= 0.48 and float(prev1["High"]) - entry > atr * 0.85
     ) and not (
-        float(prev1.get("lower_wick_ratio", 0.0) or 0.0) >= 0.48 and entry - float(prev1["Low"]) > atr * 0.80
+        float(prev1.get("lower_wick_ratio", 0.0) or 0.0) >= 0.48 and entry - float(prev1["Low"]) > atr * 0.85
     )
 
     if direction == "LONG":
@@ -427,18 +429,17 @@ def detect_smc_window(
         if choch:
             choch_level = prev_swing_high if swing_high < prev_swing_high else swing_high
 
-        # Sweep occurred within the last 1-4 1H candles and price reclaimed above swing_low
         swept_low = win_low < min(swing_low, prev_swing_low)
         liq_sweep = swept_low and entry > swing_low and not_overextended_close and no_post_spike_chop
         if liq_sweep:
-            sweep_idx = int(win_df["Low"].idxmin() == win_df.index[-1] and idx_pos or df.index.get_loc(win_df["Low"].idxmin()))
+            sweep_idx = int(df.index.get_loc(win_df["Low"].idxmin()))
             sweep_point = {"idx": sweep_idx, "price": win_low, "level": swing_low}
 
         for k in range(idx_pos - 1, max(idx_pos - 8, 1) - 1, -1):
             k_row, next_row = df.iloc[k], df.iloc[k + 1]
             impulse_after = float(next_row["Close"]) > float(k_row["High"]) and (float(next_row["Close"]) - float(next_row["Open"])) >= atr * 0.55
             ob_low, ob_high = float(k_row["Low"]), float(k_row["High"])
-            if float(k_row["Close"]) < float(k_row["Open"]) and impulse_after and entry >= ob_low - atr * 0.25 and win_low <= ob_high + atr * 0.45 and abs(entry - 0.5 * (ob_low + ob_high)) <= atr * 1.60:
+            if float(k_row["Close"]) < float(k_row["Open"]) and impulse_after and entry >= ob_low - atr * 0.25 and win_low <= ob_high + atr * 0.45 and abs(entry - 0.5 * (ob_low + ob_high)) <= atr * 1.65:
                 valid_ob = True
                 ob_anchor_price = ob_low
                 ob_zone = {"start_idx": k, "low": ob_low, "high": ob_high}
@@ -453,15 +454,15 @@ def detect_smc_window(
                     fvg_zone = {"start_idx": max(k - 2, 0), "low": fvg_low, "high": fvg_high}
                     break
 
-        not_late_spike = not ((high_px - entry) > atr * 0.75 or float(row.get("upper_wick_ratio", 0.0) or 0.0) >= 0.50)
-        if win_low <= max(ema20, ema50) + atr * 0.30 and entry >= min(ema20, ema50) - atr * 0.45 and entry > ema200 and not_overextended_close and not_late_spike and no_post_spike_chop and win_low > swing_low - atr * 0.65:
+        not_late_spike = not ((high_px - entry) > atr * 0.80 or float(row.get("upper_wick_ratio", 0.0) or 0.0) >= 0.52)
+        if win_low <= float(row["ema50"]) + atr * 0.45 and not_overextended_close and not_late_spike and no_post_spike_chop:
             pullback_valid = True
-            pullback_quality = float(np.clip(0.60 + (0.20 if valid_ob or fvg_present else 0.05) + max(0.0, 0.20 - (abs(entry - ema20) / safe_atr) * 0.15), 0.0, 1.0))
+            pullback_quality = float(np.clip(0.60 + (0.20 if valid_ob or fvg_present else 0.05), 0.0, 1.0))
 
-        strong_lower_wick = max_lower_wick >= 0.36 and entry > ema200 and not_overextended_close and not_late_spike and no_post_spike_chop
-        if (strong_lower_wick or liq_sweep) and (valid_ob or fvg_present or win_low <= ema50 + atr * 0.40):
+        strong_lower_wick = max_lower_wick >= 0.35 and not_overextended_close and not_late_spike and no_post_spike_chop
+        if (strong_lower_wick or liq_sweep) and (valid_ob or fvg_present or win_low <= float(row["ema50"]) + atr * 0.45):
             rejection_valid = True
-            rejection_quality = float(np.clip(0.54 + min(max_lower_wick * 0.60, 0.28) + (0.15 if liq_sweep else 0.0) + (0.10 if valid_ob or fvg_present else 0.0), 0.0, 1.0))
+            rejection_quality = float(np.clip(0.55 + min(max_lower_wick * 0.60, 0.28) + (0.15 if liq_sweep else 0.0), 0.0, 1.0))
 
         invalidation_price = min(win_low, ob_anchor_price) if (ob_anchor_price is not None and abs(entry - ob_anchor_price) <= atr * 1.9) else win_low
     else:
@@ -482,7 +483,7 @@ def detect_smc_window(
             k_row, next_row = df.iloc[k], df.iloc[k + 1]
             impulse_down = float(next_row["Close"]) < float(k_row["Low"]) and (float(k_row["Open"]) - float(next_row["Close"])) >= atr * 0.55
             ob_low, ob_high = float(k_row["Low"]), float(k_row["High"])
-            if float(k_row["Close"]) > float(k_row["Open"]) and impulse_down and entry <= ob_high + atr * 0.25 and win_high >= ob_low - atr * 0.45 and abs(entry - 0.5 * (ob_low + ob_high)) <= atr * 1.60:
+            if float(k_row["Close"]) > float(k_row["Open"]) and impulse_down and entry <= ob_high + atr * 0.25 and win_high >= ob_low - atr * 0.45 and abs(entry - 0.5 * (ob_low + ob_high)) <= atr * 1.65:
                 valid_ob = True
                 ob_anchor_price = ob_high
                 ob_zone = {"start_idx": k, "low": ob_low, "high": ob_high}
@@ -497,15 +498,15 @@ def detect_smc_window(
                     fvg_zone = {"start_idx": max(k - 2, 0), "low": fvg_low, "high": fvg_high}
                     break
 
-        not_late_rebound = not ((entry - low_px) > atr * 0.75 or float(row.get("lower_wick_ratio", 0.0) or 0.0) >= 0.50)
-        if win_high >= min(ema20, ema50) - atr * 0.30 and entry <= max(ema20, ema50) + atr * 0.45 and entry < ema200 and not_overextended_close and not_late_rebound and no_post_spike_chop and win_high < swing_high + atr * 0.65:
+        not_late_rebound = not ((entry - low_px) > atr * 0.80 or float(row.get("lower_wick_ratio", 0.0) or 0.0) >= 0.52)
+        if win_high >= float(row["ema50"]) - atr * 0.45 and not_overextended_close and not_late_rebound and no_post_spike_chop:
             pullback_valid = True
-            pullback_quality = float(np.clip(0.60 + (0.20 if valid_ob or fvg_present else 0.05) + max(0.0, 0.20 - (abs(entry - ema20) / safe_atr) * 0.15), 0.0, 1.0))
+            pullback_quality = float(np.clip(0.60 + (0.20 if valid_ob or fvg_present else 0.05), 0.0, 1.0))
 
-        strong_upper_wick = max_upper_wick >= 0.36 and entry < ema200 and not_overextended_close and not_late_rebound and no_post_spike_chop
-        if (strong_upper_wick or liq_sweep) and (valid_ob or fvg_present or win_high >= ema50 - atr * 0.40):
+        strong_upper_wick = max_upper_wick >= 0.35 and not_overextended_close and not_late_rebound and no_post_spike_chop
+        if (strong_upper_wick or liq_sweep) and (valid_ob or fvg_present or win_high >= float(row["ema50"]) - atr * 0.45):
             rejection_valid = True
-            rejection_quality = float(np.clip(0.54 + min(max_upper_wick * 0.60, 0.28) + (0.15 if liq_sweep else 0.0) + (0.10 if valid_ob or fvg_present else 0.0), 0.0, 1.0))
+            rejection_quality = float(np.clip(0.55 + min(max_upper_wick * 0.60, 0.28) + (0.15 if liq_sweep else 0.0), 0.0, 1.0))
 
         invalidation_price = max(win_high, ob_anchor_price) if (ob_anchor_price is not None and abs(ob_anchor_price - entry) <= atr * 1.9) else win_high
 
@@ -559,6 +560,73 @@ def detect_smc_window(
     }
 
 
+def detect_support_rejection_retest(
+    df: pd.DataFrame,
+    idx_pos: int,
+    atr: float,
+    tol_atr: float = 0.45,
+) -> dict[str, Any] | None:
+    """Detect valid horizontal support retest (LONG) or resistance/supply rejection retest (SHORT)."""
+    if idx_pos < 28:
+        return None
+    hist = df.iloc[max(0, idx_pos - 36) : idx_pos]
+    row = df.iloc[idx_pos]
+    prev = df.iloc[idx_pos - 1]
+    close_px = float(row["Close"])
+    low_px, high_px = float(row["Low"]), float(row["High"])
+    open_px = float(row["Open"])
+    lower_wick = float(row.get("lower_wick_ratio", 0.0) or 0.0)
+    upper_wick = float(row.get("upper_wick_ratio", 0.0) or 0.0)
+    tol = max(atr * tol_atr, 1e-6)
+
+    # Support retest (LONG): price tags prior swing-low/flip support and rejects higher
+    prior_lows = hist["Low"].to_numpy(float)
+    sup_level = float(np.percentile(prior_lows, 15))
+    touches_sup = int(np.sum(np.abs(prior_lows - sup_level) <= tol))
+    if (
+        touches_sup >= 2
+        and abs(low_px - sup_level) <= tol * 1.15
+        and close_px > sup_level
+        and (close_px >= open_px or lower_wick >= 0.32)
+    ):
+        inv = min(low_px, float(prev["Low"])) - atr * 0.25
+        return {
+            "direction": "LONG",
+            "pattern_mode": "SUPPORT_RETEST",
+            "tier": "A_RETEST" if lower_wick >= 0.35 else "B_RETEST",
+            "confirmations": ["SUPPORT_RETEST", f"TOUCHES_{touches_sup}"],
+            "invalidation_price": inv,
+            "pattern_score": float(np.clip(0.62 + min(lower_wick * 0.5, 0.20) + min(touches_sup * 0.05, 0.15), 0.0, 1.0)),
+            "smc_score": 0.62,
+            "window_bars": 2,
+            "chart_meta": {"idx_pos": idx_pos, "ob_zone": {"start_idx": max(0, idx_pos - 4), "low": sup_level - tol * 0.4, "high": sup_level + tol * 0.4}},
+        }
+
+    # Rejection retest (SHORT): price tags prior swing-high/supply shelf and rejects lower
+    prior_highs = hist["High"].to_numpy(float)
+    res_level = float(np.percentile(prior_highs, 85))
+    touches_res = int(np.sum(np.abs(prior_highs - res_level) <= tol))
+    if (
+        touches_res >= 2
+        and abs(high_px - res_level) <= tol * 1.15
+        and close_px < res_level
+        and (close_px <= open_px or upper_wick >= 0.32)
+    ):
+        inv = max(high_px, float(prev["High"])) + atr * 0.25
+        return {
+            "direction": "SHORT",
+            "pattern_mode": "REJECTION_RETEST",
+            "tier": "A_RETEST" if upper_wick >= 0.35 else "B_RETEST",
+            "confirmations": ["REJECTION_RETEST", f"TOUCHES_{touches_res}"],
+            "invalidation_price": inv,
+            "pattern_score": float(np.clip(0.62 + min(upper_wick * 0.5, 0.20) + min(touches_res * 0.05, 0.15), 0.0, 1.0)),
+            "smc_score": 0.62,
+            "window_bars": 2,
+            "chart_meta": {"idx_pos": idx_pos, "ob_zone": {"start_idx": max(0, idx_pos - 4), "low": res_level - tol * 0.4, "high": res_level + tol * 0.4}},
+        }
+    return None
+
+
 def evaluate_confluence_tier(
     direction: str,
     pd_pos: float,
@@ -591,10 +659,10 @@ def resolve_entry_price(direction: str, close_price: float, atr: float, setup: d
     if not zone:
         return close_price, "market"
     mid = 0.5 * (float(zone["low"]) + float(zone["high"]))
-    if abs(close_price - mid) <= atr * 0.85:
-        if direction == "LONG" and mid <= close_price:
+    if abs(close_price - mid) <= atr * 0.90:
+        if direction == "LONG" and mid <= close_price * 1.003:
             return mid, "retest"
-        if direction == "SHORT" and mid >= close_price:
+        if direction == "SHORT" and mid >= close_price * 0.997:
             return mid, "retest"
     return close_price, "market"
 
@@ -664,11 +732,6 @@ def render_signal_chart(df: pd.DataFrame, cand: dict[str, Any], out_dir: str = "
             ox0 = max(0, int(oz["start_idx"]) - start_idx)
             ax.add_patch(Rectangle((ox0, float(oz["low"])), max(1, n_bars - 1 - ox0 + 0.6), max(float(oz["high"]) - float(oz["low"]), 1e-9), facecolor="#a855f7", edgecolor="#c084fc", alpha=0.22, linestyle="--", linewidth=1.0, zorder=2))
 
-        if meta.get("fvg_zone"):
-            fz = meta["fvg_zone"]
-            fx0 = max(0, int(fz["start_idx"]) - start_idx)
-            ax.add_patch(Rectangle((fx0, float(fz["low"])), max(1, n_bars - 1 - fx0 + 0.6), max(float(fz["high"]) - float(fz["low"]), 1e-9), facecolor="#06b6d4", edgecolor="#22d3ee", alpha=0.18, linestyle=":", linewidth=1.0, zorder=2))
-
         poc = float(cand["poc"])
         entry, sl, tp = float(cand["entry"]), float(cand["stop_loss"]), float(cand["take_profit"])
         ax.axhline(poc, color="#fb923c", linestyle=":", linewidth=1.35, alpha=0.95, zorder=3)
@@ -693,9 +756,9 @@ def render_signal_chart(df: pd.DataFrame, cand: dict[str, Any], out_dir: str = "
         ax.set_ylim(min(all_lvls) - pad, max(all_lvls) + pad)
         cap_badge = f" | {cand['cap_note']}" if cand.get("cap_note") and cand["cap_note"] != "WITHIN_LIMITS" else ""
         ax.set_title(
-            f"{cand['symbol']} {cand['direction']} | Tier:{cand['tier']} ({cand['window_bars']}B {cand['entry_mode']}) | 4H:{cand['mtf_4h_bias']} | {cand['pd_zone']} | "
+            f"{cand['symbol']} {cand['direction']} | {cand['pattern_mode']} ({cand['tier']}) | 4H:{cand['mtf_4h_bias']} | {cand['pd_zone']} | "
             f"Win {cand['win_prob_pct']:.1f}% | NetR {cand['est_net_r']:+.2f}R | Score {cand['conviction_score']}{cap_badge}",
-            color="#f8fafc", fontsize=9.0, fontweight="bold", pad=10,
+            color="#f8fafc", fontsize=8.8, fontweight="bold", pad=10,
         )
         out_path = Path(out_dir) / f"{cand['symbol'].replace('/', '_')}_{cand['signal_id']}.png"
         plt.tight_layout()
@@ -835,9 +898,7 @@ def compute_self_rating(ledger_df: pd.DataFrame) -> dict[str, Any]:
         for k, g in ledger_df.groupby("pattern_mode", dropna=True):
             by_setup[str(k)] = _bucket_stats(g)
 
-    recent_streak = "NEUTRAL"
-    streak_delta = 0.0
-    drift_flag = "OK"
+    recent_streak, streak_delta, drift_flag = "NEUTRAL", 0.0, "OK"
     if not ledger_df.empty:
         dec = ledger_df[ledger_df["outcome"].isin(["WIN", "LOSS", "MANUAL_WIN", "MANUAL_LOSS"])]
         if len(dec) >= 3:
@@ -930,10 +991,12 @@ def evaluate_bar(
     entry_mode: str = "retest",
     target_rr: float = 2.5,
     sweep_window_bars: int = 4,
-    min_vol_ratio: float = 0.78,
+    alert_retests: bool = True,
+    crypto_24_7: bool = True,
+    min_vol_ratio: float = 0.72,
     hold_hours: int = 16,
 ) -> dict[str, Any] | None:
-    if idx_pos < 25:
+    if idx_pos < 28:
         return None
     row = df.iloc[idx_pos]
     close_px = float(row["Close"])
@@ -951,7 +1014,7 @@ def evaluate_bar(
     if blocked:
         return None
 
-    session_name, session_score, is_active_session = classify_session(dt_utc)
+    session_name, session_score, is_active_session = classify_session(dt_utc, group=group, crypto_24_7=crypto_24_7)
     if active_sessions_only and not is_active_session:
         return None
 
@@ -985,6 +1048,14 @@ def evaluate_bar(
         ok, t_lbl, _ = evaluate_confluence_tier("SHORT", pd_pos, max_discount_pos, bear_setup, vp["poc_dist_atr"], poc_tolerance_atr, strict_confluence)
         if ok:
             direction, setup_data, tier = "SHORT", bear_setup, t_lbl
+
+    if direction is None and alert_retests:
+        retest = detect_support_rejection_retest(df, idx_pos, atr)
+        if retest:
+            direction = retest["direction"]
+            tier = retest["tier"]
+            setup_data = retest
+
     if direction is None or setup_data is None:
         return None
 
@@ -999,19 +1070,19 @@ def evaluate_bar(
     )
 
     est_net_r = compute_net_r_estimate(entry, sl_dist, tp_dist, spread_bps, slippage_bps, carry_drag_pct, float(hold_hours))
-    mtf_bonus = 0.08 if ((direction == "LONG" and bias_4h == "BULLISH") or (direction == "SHORT" and bias_4h == "BEARISH")) else (-0.06 if bias_4h != "NEUTRAL" else 0.0)
-    pd_bonus = 0.08 if ((direction == "LONG" and pd_zone == "DISCOUNT") or (direction == "SHORT" and pd_zone == "PREMIUM")) else -0.04
-    poc_bonus = 0.08 if vp["poc_dist_atr"] <= poc_tolerance_atr else -0.03
-    tier_bonus = 0.08 if tier == "A+" else (0.04 if tier == "A" else 0.0)
+    mtf_bonus = 0.08 if ((direction == "LONG" and bias_4h == "BULLISH") or (direction == "SHORT" and bias_4h == "BEARISH")) else (-0.04 if bias_4h != "NEUTRAL" else 0.0)
+    pd_bonus = 0.08 if ((direction == "LONG" and pd_zone == "DISCOUNT") or (direction == "SHORT" and pd_zone == "PREMIUM")) else 0.0
+    poc_bonus = 0.08 if vp["poc_dist_atr"] <= poc_tolerance_atr else 0.0
+    tier_bonus = 0.08 if tier == "A+" else (0.04 if tier in {"A", "A_RETEST"} else 0.0)
 
     trend_mom = float(np.clip((abs(close_px - ema200) / max(atr * 2.5, 1e-12)) * 0.65 + min(abs(mom4) * 90.0, 0.35), 0.0, 1.0))
-    vol_part = float(np.clip(((vol_ratio - 0.70) / 1.15) * 0.65 + (np.clip(part_ratio, 0.5, 2.0) / 2.0) * 0.35, 0.0, 1.0))
+    vol_part = float(np.clip(((vol_ratio - 0.65) / 1.15) * 0.65 + (np.clip(part_ratio, 0.5, 2.0) / 2.0) * 0.35, 0.0, 1.0))
     macro_score = get_macro_alignment(context_dfs, symbol, direction)
 
     raw_conv = (
-        setup_data["pattern_score"] * 0.20
-        + setup_data["smc_score"] * 0.30
-        + vp["vp_score"] * 0.18
+        setup_data["pattern_score"] * 0.22
+        + setup_data["smc_score"] * 0.28
+        + vp["vp_score"] * 0.16
         + vol_part * 0.10
         + session_score * 0.08
         + trend_mom * 0.05
@@ -1022,13 +1093,13 @@ def evaluate_bar(
 
     win_prob_pct = round(
         float(np.clip(
-            50.0 + (conviction_score - 55.0) * 0.30
-            + (setup_data["smc_score"] - 0.50) * 15.0
+            51.0 + (conviction_score - 55.0) * 0.30
+            + (setup_data["smc_score"] - 0.50) * 14.0
             + (setup_data["pattern_score"] - 0.50) * 12.0
-            + (mtf_bonus + pd_bonus + poc_bonus + tier_bonus) * 28.0
+            + (mtf_bonus + pd_bonus + poc_bonus + tier_bonus) * 26.0
             + max(est_net_r - 1.5, 0.0) * 2.0
-            - vp["hvn_conflict"] * 2.5,
-            48.0, 86.0,
+            - vp["hvn_conflict"] * 2.0,
+            49.0, 86.0,
         )),
         1,
     )
@@ -1038,7 +1109,7 @@ def evaluate_bar(
     sid = hashlib.sha256(f"{symbol}|{direction}|{setup_data['pattern_mode']}|{used_entry_mode}|{zone_bucket}".encode()).hexdigest()[:10]
     conf_list = list(setup_data["confirmations"]) + (["POC_BOUNCE"] if vp["poc_dist_atr"] <= poc_tolerance_atr else [])
 
-    cand = {
+    return {
         "signal_id": sid,
         "created_at": now_utc.isoformat(),
         "utc_date": dt_utc.strftime("%Y-%m-%d"),
@@ -1046,9 +1117,9 @@ def evaluate_bar(
         "bar_age_hours": round(max((now_utc - dt_utc).total_seconds() / 3600.0, 0.0), 1),
         "session": session_name,
         "active_session": is_active_session,
-        "setup": f"{setup_data['pattern_mode']}:{setup_data['window_bars']}B:{'+'.join(conf_list)}",
+        "setup": f"{setup_data['pattern_mode']}:{setup_data.get('window_bars', 2)}B:{'+'.join(conf_list)}",
         "tier": tier,
-        "window_bars": setup_data["window_bars"],
+        "window_bars": setup_data.get("window_bars", 2),
         "entry_mode": used_entry_mode,
         "pattern_mode": setup_data["pattern_mode"],
         "confirmations": ",".join(conf_list),
@@ -1072,8 +1143,7 @@ def evaluate_bar(
         "approval_required": True,
         "status": "PENDING_APPROVAL",
         "_chart_meta": setup_data["chart_meta"],
-    }
-    return cand if _passes_pre_alert_sanity(cand, atr) else None
+    } if _passes_pre_alert_sanity({"direction": direction, "entry": entry, "stop_loss": stop_loss, "take_profit": take_profit}, atr) else None
 
 
 def evaluate_lookback(
@@ -1095,9 +1165,11 @@ def evaluate_lookback(
     entry_mode: str,
     target_rr: float,
     sweep_window_bars: int,
+    alert_retests: bool,
+    crypto_24_7: bool,
 ) -> dict[str, Any] | None:
     best = None
-    tier_rank = {"A+": 3, "A": 2, "B": 1}
+    tier_rank = {"A+": 4, "A": 3, "A_RETEST": 3, "B": 2, "B_RETEST": 2}
     for pos in range(max(len(df) - max(lookback_bars, 1), 0), len(df)):
         cand = evaluate_bar(
             pos, symbol, group, df, context_dfs, spread_bps, slippage_bps, carry_drag_pct,
@@ -1108,6 +1180,8 @@ def evaluate_lookback(
             entry_mode=entry_mode,
             target_rr=target_rr,
             sweep_window_bars=sweep_window_bars,
+            alert_retests=alert_retests,
+            crypto_24_7=crypto_24_7,
         )
         if cand is None:
             continue
@@ -1174,11 +1248,12 @@ def append_to_ledger(ledger_df: pd.DataFrame, candidates: list[dict[str, Any]]) 
     return pd.concat([ledger_df, pd.DataFrame(rows)], ignore_index=True) if rows else ledger_df
 
 
-def write_approval_queue(path_str: str, candidates: list[dict[str, Any]], current_session: str, session_active: bool, max_per_session: int, rating_report: dict[str, Any], enforce_caps: bool, strict_confluence: bool, target_rr: float, entry_mode: str, sweep_window_bars: int) -> None:
+def write_approval_queue(path_str: str, candidates: list[dict[str, Any]], current_session: str, session_active: bool, max_per_session: int, rating_report: dict[str, Any], enforce_caps: bool, strict_confluence: bool, target_rr: float, entry_mode: str, sweep_window_bars: int, alert_retests: bool) -> None:
     payload = {
         "updated_at": datetime.now(timezone.utc).isoformat(),
-        "policy": "WINDOW_1_4B_TIERED_CONFLUENCE_RR_TARGETS",
+        "policy": "WINDOW_1_4B_SMC_PLUS_RETEST_ALERTS",
         "strict_confluence": strict_confluence,
+        "alert_retests": alert_retests,
         "enforce_caps": enforce_caps,
         "sweep_window_bars": sweep_window_bars,
         "entry_mode": entry_mode,
@@ -1206,11 +1281,11 @@ def send_ntfy_alert(candidates: list[dict[str, Any]], session_name: str) -> None
     for c in candidates:
         cap_tag = f" | WARN:{c['cap_note']}" if c.get("cap_note") and c["cap_note"] != "WITHIN_LIMITS" else ""
         msg = _clean_ntfy_header(
-            f"[{c['signal_id']}] {c['symbol']} {c['direction']} Tier:{c['tier']} ({c['window_bars']}B {c['entry_mode']}, {c['pd_zone']}) | "
+            f"[{c['signal_id']}] {c['symbol']} {c['direction']} {c['pattern_mode']} ({c['tier']}, {c['entry_mode']}) | "
             f"Win {c['win_prob_pct']:.1f}% | E {c['entry']} | SL {c['stop_loss']} | TP {c['take_profit']} | NetR {c['est_net_r']:+.2f}R{cap_tag}",
             max_len=360,
         )
-        title = _clean_ntfy_header(f"{c['symbol']} {c['direction']} [{c['tier']}] ({session_name}) NetR {c['est_net_r']:+.2f}R", max_len=120)
+        title = _clean_ntfy_header(f"{c['symbol']} {c['direction']} {c['pattern_mode']} ({session_name})", max_len=120)
         headers = {"Title": title, "Priority": "high", "Tags": "chart_with_upwards_trend"}
         chart_path = c.get("chart_path")
         try:
@@ -1224,17 +1299,19 @@ def send_ntfy_alert(candidates: list[dict[str, Any]], session_name: str) -> None
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Forex/Crypto Scanner AI v4.1")
+    parser = argparse.ArgumentParser(description="Forex/Crypto Scanner AI v4.2")
     parser.add_argument("--fx-spread-bps", type=float, default=1.5)
     parser.add_argument("--crypto-spread-bps", type=float, default=11.0)
     parser.add_argument("--slippage-bps", type=float, default=0.5)
     parser.add_argument("--carry-drag-pct", type=float, default=1.5)
-    parser.add_argument("--min-conviction", type=float, default=58.0)
+    parser.add_argument("--min-conviction", type=float, default=56.0)
     parser.add_argument("--min-net-r", type=float, default=1.80)
     parser.add_argument("--min-win-prob", type=float, default=52.0)
     parser.add_argument("--target-rr", type=float, default=2.5)
     parser.add_argument("--entry-mode", type=str, choices=["market", "retest"], default="retest")
     parser.add_argument("--sweep-window-bars", type=int, default=4)
+    parser.add_argument("--alert-retests", type=str, default="true")
+    parser.add_argument("--crypto-24-7", type=str, default="true")
     parser.add_argument("--max-bar-age-hours", type=float, default=6.0)
     parser.add_argument("--max-hold-bars", type=int, default=24)
     parser.add_argument("--max-currency-exposure", type=int, default=2)
@@ -1284,12 +1361,14 @@ def main() -> None:
 
     active_sessions_only = parse_bool(args.active_sessions_only, default=True)
     strict_confluence = parse_bool(args.strict_confluence, default=True)
+    alert_retests = parse_bool(args.alert_retests, default=True)
+    crypto_24_7 = parse_bool(args.crypto_24_7, default=True)
     enforce_caps = parse_bool(args.enforce_caps, default=False)
     max_per_sess = max(args.max_per_session, 1)
     max_ccy_exp = max(args.max_currency_exposure, 1)
     sweep_window_bars = int(np.clip(args.sweep_window_bars, 1, 4))
 
-    current_session, _, session_active = classify_session(now_utc)
+    current_session, _, session_active = classify_session(now_utc, group="FX", crypto_24_7=False)
     prior_alerts = load_prior_alerts(args.signals_file)
     news_events = fetch_high_impact_events()
 
@@ -1304,7 +1383,7 @@ def main() -> None:
             if df.empty:
                 continue
             symbol_dfs[sym] = df
-            if active_sessions_only and not session_active:
+            if active_sessions_only and not (session_active or (group == "CRYPTO" and crypto_24_7)):
                 continue
             cand = evaluate_lookback(
                 sym, group, df, context_dfs, args.lookback_bars, bps, args.slippage_bps, args.carry_drag_pct,
@@ -1315,6 +1394,8 @@ def main() -> None:
                 entry_mode=args.entry_mode,
                 target_rr=max(float(args.target_rr), 1.5),
                 sweep_window_bars=sweep_window_bars,
+                alert_retests=alert_retests,
+                crypto_24_7=crypto_24_7,
             )
             if cand:
                 evaluated.append(cand)
@@ -1334,50 +1415,50 @@ def main() -> None:
     calibrated.sort(key=lambda it: (it[0]["tier"], it[0]["est_net_r"], it[0]["conviction_score"]), reverse=True)
 
     selected: list[dict[str, Any]] = []
-    if not active_sessions_only or session_active:
-        for cand, eff_min_conv in calibrated:
-            if not should_alert_candidate(cand, prior_alerts):
-                log(f"[SKIP_DIAG] {cand['symbol']:8s} | DEDUP ({cand['signal_id']})")
-                continue
-            if not (cand["win_prob_pct"] >= args.min_win_prob and cand["conviction_score"] >= eff_min_conv and cand["est_net_r"] >= args.min_net_r):
-                log(
-                    f"[SKIP_DIAG] {cand['symbol']:8s} | FLOOR win%={cand['win_prob_pct']:.1f}/{args.min_win_prob:.1f} "
-                    f"score={cand['conviction_score']:.1f}/{eff_min_conv:.1f} netR={cand['est_net_r']:+.2f}/{args.min_net_r:.2f}"
-                )
-                continue
+    for cand, eff_min_conv in calibrated:
+        if active_sessions_only and not cand["active_session"]:
+            continue
+        if not should_alert_candidate(cand, prior_alerts):
+            log(f"[SKIP_DIAG] {cand['symbol']:8s} | DEDUP ({cand['signal_id']})")
+            continue
+        if not (cand["win_prob_pct"] >= args.min_win_prob and cand["conviction_score"] >= eff_min_conv and cand["est_net_r"] >= args.min_net_r):
+            log(
+                f"[SKIP_DIAG] {cand['symbol']:8s} | FLOOR win%={cand['win_prob_pct']:.1f}/{args.min_win_prob:.1f} "
+                f"score={cand['conviction_score']:.1f}/{eff_min_conv:.1f} netR={cand['est_net_r']:+.2f}/{args.min_net_r:.2f}"
+            )
+            continue
 
-            within_exposure = check_currency_exposure(cand, ledger_df, selected, max_ccy_exp)
-            within_session_cap = len(selected) < max_per_sess
-            notes = []
-            if not within_exposure:
-                notes.append(f"OVER_EXPOSURE(>{max_ccy_exp})")
-            if not within_session_cap:
-                notes.append(f"OVER_SESSION_CAP(>{max_per_sess})")
+        within_exposure = check_currency_exposure(cand, ledger_df, selected, max_ccy_exp)
+        within_session_cap = len(selected) < max_per_sess
+        notes = []
+        if not within_exposure:
+            notes.append(f"OVER_EXPOSURE(>{max_ccy_exp})")
+        if not within_session_cap:
+            notes.append(f"OVER_SESSION_CAP(>{max_per_sess})")
 
-            if enforce_caps and notes:
-                log(f"[SKIP_DIAG] {cand['symbol']:8s} | CAP {' & '.join(notes)}")
-                continue
+        if enforce_caps and notes:
+            log(f"[SKIP_DIAG] {cand['symbol']:8s} | CAP {' & '.join(notes)}")
+            continue
 
-            cand["exposure_warning"] = not within_exposure
-            cand["cap_note"] = " | ".join(notes) if notes else "WITHIN_LIMITS"
+        cand["exposure_warning"] = not within_exposure
+        cand["cap_note"] = " | ".join(notes) if notes else "WITHIN_LIMITS"
 
-            sym_df = symbol_dfs.get(cand["symbol"])
-            if sym_df is not None:
-                cand["chart_path"] = render_signal_chart(sym_df, cand, out_dir=args.charts_dir)
-            selected.append(cand)
-            log(f"[SELECTED] {cand['symbol']:8s} | {cand['direction']:5s} | Tier:{cand['tier']} | {cand['window_bars']}B | {cand['entry_mode']} | netR={cand['est_net_r']:+.2f}R | {cand['cap_note']}")
+        sym_df = symbol_dfs.get(cand["symbol"])
+        if sym_df is not None:
+            cand["chart_path"] = render_signal_chart(sym_df, cand, out_dir=args.charts_dir)
+        selected.append(cand)
+        log(f"[SELECTED] {cand['symbol']:8s} | {cand['direction']:5s} | {cand['pattern_mode']} | {cand['tier']} | netR={cand['est_net_r']:+.2f}R | {cand['cap_note']}")
 
     ledger_df = append_to_ledger(ledger_df, selected)
     save_ledger(args.ledger_file, ledger_df)
     append_signals_csv(args.signals_file, selected)
-    write_approval_queue(args.queue_file, selected, current_session, session_active, max_per_sess, rating_report, enforce_caps, strict_confluence, args.target_rr, args.entry_mode, sweep_window_bars)
+    write_approval_queue(args.queue_file, selected, current_session, session_active, max_per_sess, rating_report, enforce_caps, strict_confluence, args.target_rr, args.entry_mode, sweep_window_bars, alert_retests)
     send_ntfy_alert(selected, current_session)
 
     log("\n==== RESULTS ====")
     log(
         f"SESSION_SIGNALS | queued_now={len(selected):2d} | max_per_session={max_per_sess} "
-        f"| enforce_caps={enforce_caps} | strict_confluence={strict_confluence} "
-        f"| sweep_window_bars={sweep_window_bars} | entry_mode={args.entry_mode} | target_rr={args.target_rr:.1f} "
+        f"| enforce_caps={enforce_caps} | alert_retests={alert_retests} | crypto_24_7={crypto_24_7} "
         f"| session={current_session} | scanner_grade={ov['grade']} ({ov['rating_score']})"
     )
 
