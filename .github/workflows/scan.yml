@@ -34,22 +34,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p artifacts charts
-
-          SCRIPT_PATH=""
-          for candidate in "fx-scanner.py" "fx-scanner/fx-scanner.py"; do
-            if [ -f "$candidate" ]; then
-              SCRIPT_PATH="$candidate"
-              break
-            fi
-          done
-
-          if [ -z "$SCRIPT_PATH" ]; then
-            echo "[FATAL] Could not find fx-scanner.py at repo root or fx-scanner/fx-scanner.py" >&2
-            ls -la
-            exit 2
-          fi
-
-          python "$SCRIPT_PATH" \
+          python fx-scanner.py \
             --signals-file signals_log.csv \
             --ledger-file alert_ledger.csv \
             --rating-file performance_rating.json \
@@ -75,59 +60,35 @@ jobs:
             echo "## Forex Scanner AI results"
             echo ""
             if [ -f artifacts/output.txt ]; then
-              MATCHES=$(grep -E "RESULTS|SESSION_SIGNALS|[RATING]|[SELECTED]|[INFO]" artifacts/output.txt || true)
-              if [ -n "$MATCHES" ]; then
-                echo '```text'
-                echo "$MATCHES"
-                echo '```'
-              else
-                echo "- No RESULTS/SESSION_SIGNALS lines in \`artifacts/output.txt\` (showing tail):"
-                echo '```text'
-                tail -n 10 artifacts/output.txt
-                echo '```'
-              fi
+              echo '```text'
+              grep -E "RESULTS|SESSION_SIGNALS|[RATING]|[SELECTED]|[INFO]" artifacts/output.txt || tail -n 15 artifacts/output.txt
+              echo '```'
             else
-              echo "- \`artifacts/output.txt\` was not created."
-            fi
-
-            if [ -f performance_rating.json ]; then
-              echo ""
-              python3 -c 'import json; d=json.load(open("performance_rating.json",encoding="utf-8")); ov=d.get("overall",{}); print(f"- **Grade:** {ov.get(\"grade\",\"?\")} ({ov.get(\"rating_score\",\"?\")}) | **W/L/EXP/PEND:** {ov.get(\"wins\",0)}/{ov.get(\"losses\",0)}/{ov.get(\"expired\",0)}/{ov.get(\"pending\",0)} | **WR:** {ov.get(\"win_rate_pct\",0)}% | **Avg R:** {ov.get(\"avg_realized_r\",0)} | **Drift:** {d.get(\"drift_flag\",\"OK\")}")'
+              echo "No output log generated."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Stage scan-report artifact
-        if: always()
-        shell: bash
-        run: |
-          rm -rf _artifact_bundle
-          mkdir -p _artifact_bundle/charts
-          for f in \
-            artifacts/output.txt \
-            signals_log.csv \
-            alert_ledger.csv \
-            pending_approval.json \
-            performance_rating.json; do
-            [ -f "$f" ] && cp "$f" "_artifact_bundle/$(basename "$f")"
-          done
-          cp -r charts/. _artifact_bundle/charts/ 2>/dev/null || true
 
       - name: Upload scan-report artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: scan-report-${{ github.run_id }}
-          path: _artifact_bundle
+          path: |
+            artifacts/output.txt
+            signals_log.csv
+            alert_ledger.csv
+            pending_approval.json
+            performance_rating.json
+            charts/
           if-no-files-found: warn
           include-hidden-files: false
 
       - name: Commit updated scanner state
         shell: bash
         run: |
-          rm -rf _artifact_bundle
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A
+          git add signals_log.csv alert_ledger.csv performance_rating.json pending_approval.json charts/
           if ! git diff --cached --quiet; then
             git commit -m "chore(scanner): persist ledger and rating state [skip ci]"
             git push
