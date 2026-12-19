@@ -1,5 +1,5 @@
 {
-  "updated_at": "2026-12-19T04:38:10.968414+00:00",
+  "updated_at": "2026-12-19T05:34:03.131155+00:00",
   "policy": "WINDOW_1_4B_TIERED_CONFLUENCE_RR_TARGETS",
   "strict_confluence": true,
   "enforce_caps": false,
