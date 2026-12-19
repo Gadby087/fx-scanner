@@ -77,17 +77,7 @@ jobs:
 
             if [ -f performance_rating.json ]; then
               echo ""
-              python3 - <<'PY'
-          import json
-          d = json.load(open("performance_rating.json", encoding="utf-8"))
-          ov = d.get("overall", {})
-          print(
-              f"- **Grade:** {ov.get('grade', '?')} ({ov.get('rating_score', '?')}) | "
-              f"**W/L/EXP/PEND:** {ov.get('wins', 0)}/{ov.get('losses', 0)}/{ov.get('expired', 0)}/{ov.get('pending', 0)} | "
-              f"**WR:** {ov.get('win_rate_pct', 0)}% | **Avg R:** {ov.get('avg_realized_r', 0)} | "
-              f"**Drift:** {d.get('drift_flag', 'OK')}"
-          )
-          PY
+              python3 -c 'import json; d=json.load(open("performance_rating.json",encoding="utf-8")); ov=d.get("overall",{}); print(f"- **Grade:** {ov.get(\"grade\",\"?\")} ({ov.get(\"rating_score\",\"?\")}) | **W/L/EXP/PEND:** {ov.get(\"wins\",0)}/{ov.get(\"losses\",0)}/{ov.get(\"expired\",0)}/{ov.get(\"pending\",0)} | **WR:** {ov.get(\"win_rate_pct\",0)}% | **Avg R:** {ov.get(\"avg_realized_r\",0)} | **Drift:** {d.get(\"drift_flag\",\"OK\")}")'
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
