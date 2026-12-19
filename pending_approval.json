@@ -1,12 +1,12 @@
 {
-  "updated_at": "2026-12-19T11:29:57.706759+00:00",
+  "updated_at": "2026-12-19T12:41:43.570211+00:00",
   "policy": "WINDOW_1_4B_TIERED_CONFLUENCE_RR_TARGETS",
   "strict_confluence": true,
   "enforce_caps": false,
   "sweep_window_bars": 4,
   "entry_mode": "retest",
   "target_rr": 2.5,
-  "current_utc_session": "LONDON",
+  "current_utc_session": "LDN_NY_OVERLAP",
   "active_session_window": true,
   "max_per_session": 2,
   "scanner_rating": {
