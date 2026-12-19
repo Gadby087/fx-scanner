@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Forex/Crypto Scanner AI v4.2: 1-4B SMC window + Support/Rejection Retest alerts + 24/7 crypto option."""
+"""Forex/Crypto Scanner AI v4.3: 1-4B SMC window + sweep-enforced Support/Rejection Retest alerts."""
 
 import argparse
 from datetime import datetime, timedelta, timezone
@@ -565,64 +565,89 @@ def detect_support_rejection_retest(
     idx_pos: int,
     atr: float,
     tol_atr: float = 0.45,
+    window_bars: int = 4,
 ) -> dict[str, Any] | None:
-    """Detect valid horizontal support retest (LONG) or resistance/supply rejection retest (SHORT)."""
+    """Detect horizontal support/resistance retest ONLY when backed by a valid 1-4B liquidity sweep."""
     if idx_pos < 28:
         return None
-    hist = df.iloc[max(0, idx_pos - 36) : idx_pos]
+    win_len = int(np.clip(window_bars, 1, 4))
+    start_pos = max(1, idx_pos - win_len + 1)
+    win_df = df.iloc[start_pos : idx_pos + 1]
+
+    # Measure historical support/resistance before the current 1-4B sweep window
+    hist = df.iloc[max(0, start_pos - 36) : start_pos]
+    if len(hist) < 16:
+        return None
+
     row = df.iloc[idx_pos]
     prev = df.iloc[idx_pos - 1]
     close_px = float(row["Close"])
-    low_px, high_px = float(row["Low"]), float(row["High"])
     open_px = float(row["Open"])
-    lower_wick = float(row.get("lower_wick_ratio", 0.0) or 0.0)
-    upper_wick = float(row.get("upper_wick_ratio", 0.0) or 0.0)
+    win_low = float(win_df["Low"].min())
+    win_high = float(win_df["High"].max())
+    max_lower_wick = float(pd.to_numeric(win_df["lower_wick_ratio"], errors="coerce").fillna(0.0).max())
+    max_upper_wick = float(pd.to_numeric(win_df["upper_wick_ratio"], errors="coerce").fillna(0.0).max())
     tol = max(atr * tol_atr, 1e-6)
+    min_sweep = max(atr * 0.05, 1e-6)
 
-    # Support retest (LONG): price tags prior swing-low/flip support and rejects higher
+    # Support retest (LONG): prior multi-touch support -> 1-4B liquidity sweep below -> close reclaim above
     prior_lows = hist["Low"].to_numpy(float)
     sup_level = float(np.percentile(prior_lows, 15))
     touches_sup = int(np.sum(np.abs(prior_lows - sup_level) <= tol))
+    swept_sup = (win_low < sup_level - min_sweep) and (win_low >= sup_level - atr * 1.35)
     if (
         touches_sup >= 2
-        and abs(low_px - sup_level) <= tol * 1.15
+        and swept_sup
         and close_px > sup_level
-        and (close_px >= open_px or lower_wick >= 0.32)
+        and (close_px >= open_px or max_lower_wick >= 0.32)
     ):
-        inv = min(low_px, float(prev["Low"])) - atr * 0.25
+        sweep_idx = int(df.index.get_loc(win_df["Low"].idxmin()))
+        inv = min(win_low, float(prev["Low"])) - atr * 0.20
         return {
             "direction": "LONG",
             "pattern_mode": "SUPPORT_RETEST",
-            "tier": "A_RETEST" if lower_wick >= 0.35 else "B_RETEST",
-            "confirmations": ["SUPPORT_RETEST", f"TOUCHES_{touches_sup}"],
+            "tier": "A_RETEST" if max_lower_wick >= 0.35 else "B_RETEST",
+            "confirmations": ["SUPPORT_RETEST", "LIQ_SWEEP", f"TOUCHES_{touches_sup}"],
+            "liq_sweep": True,
             "invalidation_price": inv,
-            "pattern_score": float(np.clip(0.62 + min(lower_wick * 0.5, 0.20) + min(touches_sup * 0.05, 0.15), 0.0, 1.0)),
-            "smc_score": 0.62,
-            "window_bars": 2,
-            "chart_meta": {"idx_pos": idx_pos, "ob_zone": {"start_idx": max(0, idx_pos - 4), "low": sup_level - tol * 0.4, "high": sup_level + tol * 0.4}},
+            "pattern_score": float(np.clip(0.66 + min(max_lower_wick * 0.5, 0.20) + min(touches_sup * 0.04, 0.14), 0.0, 1.0)),
+            "smc_score": 0.72,
+            "window_bars": win_len,
+            "chart_meta": {
+                "idx_pos": idx_pos,
+                "ob_zone": {"start_idx": max(0, sweep_idx - 2), "low": sup_level - tol * 0.4, "high": sup_level + tol * 0.4},
+                "sweep_point": {"idx": sweep_idx, "price": win_low, "level": sup_level},
+            },
         }
 
-    # Rejection retest (SHORT): price tags prior swing-high/supply shelf and rejects lower
+    # Rejection retest (SHORT): prior multi-touch resistance -> 1-4B liquidity sweep above -> close reclaim below
     prior_highs = hist["High"].to_numpy(float)
     res_level = float(np.percentile(prior_highs, 85))
     touches_res = int(np.sum(np.abs(prior_highs - res_level) <= tol))
+    swept_res = (win_high > res_level + min_sweep) and (win_high <= res_level + atr * 1.35)
     if (
         touches_res >= 2
-        and abs(high_px - res_level) <= tol * 1.15
+        and swept_res
         and close_px < res_level
-        and (close_px <= open_px or upper_wick >= 0.32)
+        and (close_px <= open_px or max_upper_wick >= 0.32)
     ):
-        inv = max(high_px, float(prev["High"])) + atr * 0.25
+        sweep_idx = int(df.index.get_loc(win_df["High"].idxmax()))
+        inv = max(win_high, float(prev["High"])) + atr * 0.20
         return {
             "direction": "SHORT",
             "pattern_mode": "REJECTION_RETEST",
-            "tier": "A_RETEST" if upper_wick >= 0.35 else "B_RETEST",
-            "confirmations": ["REJECTION_RETEST", f"TOUCHES_{touches_res}"],
+            "tier": "A_RETEST" if max_upper_wick >= 0.35 else "B_RETEST",
+            "confirmations": ["REJECTION_RETEST", "LIQ_SWEEP", f"TOUCHES_{touches_res}"],
+            "liq_sweep": True,
             "invalidation_price": inv,
-            "pattern_score": float(np.clip(0.62 + min(upper_wick * 0.5, 0.20) + min(touches_res * 0.05, 0.15), 0.0, 1.0)),
-            "smc_score": 0.62,
-            "window_bars": 2,
-            "chart_meta": {"idx_pos": idx_pos, "ob_zone": {"start_idx": max(0, idx_pos - 4), "low": res_level - tol * 0.4, "high": res_level + tol * 0.4}},
+            "pattern_score": float(np.clip(0.66 + min(max_upper_wick * 0.5, 0.20) + min(touches_res * 0.04, 0.14), 0.0, 1.0)),
+            "smc_score": 0.72,
+            "window_bars": win_len,
+            "chart_meta": {
+                "idx_pos": idx_pos,
+                "ob_zone": {"start_idx": max(0, sweep_idx - 2), "low": res_level - tol * 0.4, "high": res_level + tol * 0.4},
+                "sweep_point": {"idx": sweep_idx, "price": win_high, "level": res_level},
+            },
         }
     return None
 
@@ -731,6 +756,12 @@ def render_signal_chart(df: pd.DataFrame, cand: dict[str, Any], out_dir: str = "
             oz = meta["ob_zone"]
             ox0 = max(0, int(oz["start_idx"]) - start_idx)
             ax.add_patch(Rectangle((ox0, float(oz["low"])), max(1, n_bars - 1 - ox0 + 0.6), max(float(oz["high"]) - float(oz["low"]), 1e-9), facecolor="#a855f7", edgecolor="#c084fc", alpha=0.22, linestyle="--", linewidth=1.0, zorder=2))
+
+        if meta.get("sweep_point"):
+            sp = meta["sweep_point"]
+            sx = int(sp["idx"]) - start_idx
+            if 0 <= sx < n_bars:
+                ax.scatter([sx], [float(sp["price"])], color="#facc15", edgecolor="#0f172a", linewidth=0.9, s=80, marker="o", zorder=6)
 
         poc = float(cand["poc"])
         entry, sl, tp = float(cand["entry"]), float(cand["stop_loss"]), float(cand["take_profit"])
@@ -1050,7 +1081,7 @@ def evaluate_bar(
             direction, setup_data, tier = "SHORT", bear_setup, t_lbl
 
     if direction is None and alert_retests:
-        retest = detect_support_rejection_retest(df, idx_pos, atr)
+        retest = detect_support_rejection_retest(df, idx_pos, atr, window_bars=sweep_window_bars)
         if retest:
             direction = retest["direction"]
             tier = retest["tier"]
@@ -1109,7 +1140,7 @@ def evaluate_bar(
     sid = hashlib.sha256(f"{symbol}|{direction}|{setup_data['pattern_mode']}|{used_entry_mode}|{zone_bucket}".encode()).hexdigest()[:10]
     conf_list = list(setup_data["confirmations"]) + (["POC_BOUNCE"] if vp["poc_dist_atr"] <= poc_tolerance_atr else [])
 
-    return {
+    cand = {
         "signal_id": sid,
         "created_at": now_utc.isoformat(),
         "utc_date": dt_utc.strftime("%Y-%m-%d"),
@@ -1143,7 +1174,8 @@ def evaluate_bar(
         "approval_required": True,
         "status": "PENDING_APPROVAL",
         "_chart_meta": setup_data["chart_meta"],
-    } if _passes_pre_alert_sanity({"direction": direction, "entry": entry, "stop_loss": stop_loss, "take_profit": take_profit}, atr) else None
+    }
+    return cand if _passes_pre_alert_sanity(cand, atr) else None
 
 
 def evaluate_lookback(
@@ -1251,7 +1283,7 @@ def append_to_ledger(ledger_df: pd.DataFrame, candidates: list[dict[str, Any]]) 
 def write_approval_queue(path_str: str, candidates: list[dict[str, Any]], current_session: str, session_active: bool, max_per_session: int, rating_report: dict[str, Any], enforce_caps: bool, strict_confluence: bool, target_rr: float, entry_mode: str, sweep_window_bars: int, alert_retests: bool) -> None:
     payload = {
         "updated_at": datetime.now(timezone.utc).isoformat(),
-        "policy": "WINDOW_1_4B_SMC_PLUS_RETEST_ALERTS",
+        "policy": "WINDOW_1_4B_SMC_PLUS_SWEEP_RETEST_ALERTS",
         "strict_confluence": strict_confluence,
         "alert_retests": alert_retests,
         "enforce_caps": enforce_caps,
@@ -1299,7 +1331,7 @@ def send_ntfy_alert(candidates: list[dict[str, Any]], session_name: str) -> None
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Forex/Crypto Scanner AI v4.2")
+    parser = argparse.ArgumentParser(description="Forex/Crypto Scanner AI v4.3")
     parser.add_argument("--fx-spread-bps", type=float, default=1.5)
     parser.add_argument("--crypto-spread-bps", type=float, default=11.0)
     parser.add_argument("--slippage-bps", type=float, default=0.5)
