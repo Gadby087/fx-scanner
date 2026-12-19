@@ -1,9 +1,9 @@
 name: scan
 
 on:
+  workflow_dispatch:
   schedule:
     - cron: "0 * * * *"
-  workflow_dispatch:
 
 permissions:
   contents: write
@@ -14,9 +14,6 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          ref: main
-          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -24,56 +21,109 @@ jobs:
           python-version: "3.12"
 
       - name: Install dependencies
+        shell: bash
         run: |
           python -m pip install --upgrade pip
-          pip install matplotlib numpy pandas requests yfinance
+          pip install numpy pandas requests yfinance matplotlib
 
       - name: Run Forex Scanner AI
+        shell: bash
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           NTFY_SERVER: ${{ secrets.NTFY_SERVER }}
         run: |
-          mkdir -p artifacts
-          python forex_scanner.py \
+          set -euo pipefail
+          mkdir -p artifacts charts
+          python fx-scanner.py \
             --signals-file signals_log.csv \
             --ledger-file alert_ledger.csv \
             --rating-file performance_rating.json \
             --queue-file pending_approval.json \
             --charts-dir charts \
-            | tee artifacts/scan_output.txt
-          cp -f signals_log.csv pending_approval.json alert_ledger.csv performance_rating.json artifacts/ 2>/dev/null || true
+            --target-rr 2.5 \
+            --entry-mode retest \
+            --sweep-window-bars 4 \
+            --alert-retests true \
+            --crypto-24-7 true \
+            --min-net-r 1.80 \
+            --min-win-prob 52.0 \
+            --min-conviction 56.0 \
+            --lookback-bars 6 \
+            --enforce-caps false \
+            2>&1 | tee artifacts/output.txt
 
       - name: Write job summary
+        if: always()
+        shell: bash
         run: |
           {
             echo "## Forex Scanner AI results"
-            echo '```text'
-            sed -n '/==== RESULTS ====/,$p' artifacts/scan_output.txt 2>/dev/null || tail -n 20 artifacts/scan_output.txt
-            echo '```'
+            echo ""
+            if [ -f artifacts/output.txt ]; then
+              MATCHES=$(grep -E "RESULTS|SESSION_SIGNALS|[RATING]|[SELECTED]|[INFO]" artifacts/output.txt || true)
+              if [ -n "$MATCHES" ]; then
+                echo '```text'
+                echo "$MATCHES"
+                echo '```'
+              else
+                echo "- No RESULTS/SESSION_SIGNALS lines in \`artifacts/output.txt\` (showing tail):"
+                echo '```text'
+                tail -n 10 artifacts/output.txt
+                echo '```'
+              fi
+            else
+              echo "- \`artifacts/output.txt\` was not created."
+            fi
+
+            if [ -f performance_rating.json ]; then
+              echo ""
+              python3 - <<'PY'
+          import json
+          d = json.load(open("performance_rating.json", encoding="utf-8"))
+          ov = d.get("overall", {})
+          print(
+              f"- **Grade:** {ov.get('grade', '?')} ({ov.get('rating_score', '?')}) | "
+              f"**W/L/EXP/PEND:** {ov.get('wins', 0)}/{ov.get('losses', 0)}/{ov.get('expired', 0)}/{ov.get('pending', 0)} | "
+              f"**WR:** {ov.get('win_rate_pct', 0)}% | **Avg R:** {ov.get('avg_realized_r', 0)} | "
+              f"**Drift:** {d.get('drift_flag', 'OK')}"
+          )
+          PY
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload scan report artifact
+      - name: Stage scan-report artifact
+        if: always()
+        shell: bash
+        run: |
+          rm -rf _artifact_bundle
+          mkdir -p _artifact_bundle/charts
+          for f in \
+            artifacts/output.txt \
+            signals_log.csv \
+            alert_ledger.csv \
+            pending_approval.json \
+            performance_rating.json; do
+            [ -f "$f" ] && cp "$f" "_artifact_bundle/$(basename "$f")"
+          done
+          cp -r charts/. _artifact_bundle/charts/ 2>/dev/null || true
+
+      - name: Upload scan-report artifact
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: scan-report-${{ github.run_id }}
-          path: |
-            artifacts/scan_output.txt
-            artifacts/signals_log.csv
-            artifacts/pending_approval.json
-            artifacts/alert_ledger.csv
-            artifacts/performance_rating.json
-            charts/*.png
-          if-no-files-found: ignore
+          path: _artifact_bundle
+          if-no-files-found: warn
+          include-hidden-files: false
 
       - name: Commit updated scanner state
+        shell: bash
         run: |
+          rm -rf _artifact_bundle
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -f signals_log.csv pending_approval.json alert_ledger.csv performance_rating.json 2>/dev/null || true
-          if git diff --cached --quiet; then
-            echo "No state changes to commit."
-          else
-            git commit -m "chore(scanner): persist ledger and rating state [run ${{ github.run_id }}]"
-            git pull --rebase origin main
-            git push origin main
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(scanner): persist ledger and rating state [skip ci]"
+            git push
           fi
