@@ -34,7 +34,19 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p artifacts charts
-          python fx-scanner.py \
+
+          SCRIPT=""
+          if [ -f "fx-scanner.py" ]; then
+            SCRIPT="fx-scanner.py"
+          elif [ -f "fx-scanner/fx-scanner.py" ]; then
+            SCRIPT="fx-scanner/fx-scanner.py"
+          else
+            echo "[FATAL] fx-scanner.py not found in repo" >&2
+            find . -maxdepth 3 -name "*.py" >&2 || true
+            exit 2
+          fi
+
+          python "$SCRIPT" \
             --signals-file signals_log.csv \
             --ledger-file alert_ledger.csv \
             --rating-file performance_rating.json \
@@ -61,7 +73,7 @@ jobs:
             echo ""
             if [ -f artifacts/output.txt ]; then
               echo '```text'
-              grep -E "RESULTS|SESSION_SIGNALS|[RATING]|[SELECTED]|[INFO]" artifacts/output.txt || tail -n 15 artifacts/output.txt
+              grep -E "RESULTS|SESSION_SIGNALS|[RATING]|[SELECTED]|[INFO]|[FATAL]|can't open file" artifacts/output.txt || tail -n 15 artifacts/output.txt
               echo '```'
             else
               echo "No output log generated."
@@ -88,7 +100,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add signals_log.csv alert_ledger.csv performance_rating.json pending_approval.json charts/
+          git add signals_log.csv alert_ledger.csv performance_rating.json pending_approval.json charts/ 2>/dev/null || true
           if ! git diff --cached --quiet; then
             git commit -m "chore(scanner): persist ledger and rating state [skip ci]"
             git push
