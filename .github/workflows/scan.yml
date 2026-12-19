@@ -35,12 +35,14 @@ jobs:
           set -euo pipefail
           mkdir -p artifacts charts
 
-          if [ -f "fx-scanner.py" ]; then
+          if [ -f "forex_scanner.py" ]; then
+            TARGET="forex_scanner.py"
+          elif [ -f "fx-scanner.py" ]; then
             TARGET="fx-scanner.py"
           elif [ -f "fx-scanner/fx-scanner.py" ]; then
             TARGET="fx-scanner/fx-scanner.py"
           else
-            echo "[FATAL] fx-scanner.py not found in workspace" | tee artifacts/output.txt
+            echo "[FATAL] No scanner script found in workspace" | tee artifacts/output.txt
             ls -la | tee -a artifacts/output.txt
             exit 1
           fi
