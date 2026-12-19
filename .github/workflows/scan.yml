@@ -34,7 +34,22 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p artifacts charts
-          python fx-scanner.py \
+
+          SCRIPT_PATH=""
+          for candidate in "fx-scanner.py" "fx-scanner/fx-scanner.py"; do
+            if [ -f "$candidate" ]; then
+              SCRIPT_PATH="$candidate"
+              break
+            fi
+          done
+
+          if [ -z "$SCRIPT_PATH" ]; then
+            echo "[FATAL] Could not find fx-scanner.py at repo root or fx-scanner/fx-scanner.py" >&2
+            ls -la
+            exit 2
+          fi
+
+          python "$SCRIPT_PATH" \
             --signals-file signals_log.csv \
             --ledger-file alert_ledger.csv \
             --rating-file performance_rating.json \
